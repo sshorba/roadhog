@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "esp_ota_ops.h"
+#include "esp_image_format.h"
 #include "ota_boot_health.h"
 #include "modem_lifecycle.h"
 
@@ -56,7 +57,8 @@ static const char *incoming;
 static unsigned queries, escapes, hangups, notifications;
 static bool fault;
 static bool gps_sample_error, gps_sample_late, lte_registered;
-static unsigned editor_aborts;
+static unsigned editor_aborts, gps_start_attempts;
+static bool delay_editor_final, gps_start_rejected;
 static bool driver_installed, fail_open;
 static unsigned driver_opens, driver_closes;
 
@@ -130,6 +132,15 @@ esp_err_t esp_ota_get_state_partition(const esp_partition_t *part, esp_ota_img_s
     return ESP_OK;
 }
 bool esp_ota_check_rollback_is_possible(void) { return fallback; }
+esp_err_t esp_image_verify(int mode, const esp_partition_pos_t *position,
+                           esp_image_metadata_t *image)
+{
+    (void)mode;
+    (void)position;
+    (void)image;
+    assert(false);
+    return ESP_FAIL;
+}
 void esp_restart(void) { ++restarts; }
 esp_err_t esp_ota_mark_app_valid_cancel_rollback(void)
 {
@@ -196,15 +207,26 @@ static int uart_write_bytes(uart_port_t port, const char *data, size_t size)
     assert(port == 1 && !*incoming);
     if (size == 1 && data[0] == 0x1b) {
         ++editor_aborts;
-        incoming = "\r\nERROR\r\n";
+        incoming = delay_editor_final ? "" : "\r\nERROR\r\n";
         return 1;
     }
     if (size == 10 && !memcmp(data, "AT+CMGS=1\r", size)) {
         return (int)size; // Its prompt will arrive after reconnect.
     }
     if (scenario == STATUS_SAMPLE) {
-        if (size == 9 && !memcmp(data, "AT+CGPS?\r", size)) {
+        if (size == 9 && !memcmp(data, "AT+CMGF?\r", size)) {
+            incoming = "\r\n+CMGF: 0\r\nOK\r\n";
+        } else if ((size == 3 && !memcmp(data, "AT\r", size)) ||
+                   (size == 8 && !memcmp(data, "AT+CNMA\r", size))) {
+            incoming = "\r\nOK\r\n";
+        } else if (size == 10 && !memcmp(data, "AT+CGPS=1\r", size)) {
+            ++gps_start_attempts;
+            incoming = "\r\nERROR\r\n";
+        } else if (size == 9 && !memcmp(data, "AT+CGPS?\r", size)) {
             incoming = gps_sample_error ? "\r\nERROR\r\n" : "\r\n+CGPS: 1,1\r\nOK\r\n";
+            if (gps_start_rejected) {
+                incoming = "\r\n+CGPS: 0,1\r\nOK\r\n";
+            }
             gps_sample_error = false;
             if (gps_sample_late) {
                 response_at = elapsed + 3100000;
@@ -334,7 +356,8 @@ static void boot_case(esp_ota_img_states_t initial, case_t test, bool other_chec
     bool recovers = test == DROPPED;
     esp_err_t startup = run_case(test, recovers ? ESP_OK : ESP_ERR_INVALID_STATE,
                                  test == STALE_ESCAPE ? 2 : 3, 0, 0);
-    ota_boot_health_finish(startup == ESP_OK && other_checks_pass, startup != ESP_OK || !other_checks_pass);
+    ota_health_state_t health = {0};
+    ota_boot_health_finish(&health, startup == ESP_OK && other_checks_pass, startup != ESP_OK || !other_checks_pass);
     assert(marks == expected_marks && rollbacks == expected_rollbacks);
     assert(boot_state == (expected_marks ? ESP_OTA_IMG_VALID : initial));
 }
@@ -444,6 +467,47 @@ static void reconnect_cases(void)
     }
 }
 
+static void repeated_reconnect_cases(void)
+{
+    const modem_config_t config = {.port = 1, .tx_pin = 17, .rx_pin = 18, .baud_rate = 115200};
+    modem_t *modem;
+    modem_result_t result;
+    for (unsigned sms = 0; sms <= 1; ++sms) {
+        unsigned previous_aborts = editor_aborts;
+        incoming = "";
+        queries = 0;
+        scenario = SILENT;
+        delay_editor_final = sms != 0;
+        assert(modem_open(&config, &modem) == ESP_OK);
+        modem_watch_restart(modem);
+        esp_err_t error = sms ? modem_submit_sms(modem, 1, "0000", &result) :
+                               modem_command(modem, "AT+CSQ", NULL, 100, NULL, 0, &result);
+        assert(error == ESP_ERR_TIMEOUT);
+        modem_close(modem);
+
+        assert(modem_open(&config, &modem) == ESP_OK);
+        incoming = sms ? "\r\nOK\r\n> " : "\r\nOK\r\n";
+        response_at = elapsed + 500000;
+        assert(modem_sync_startup(modem) == (sms ? ESP_ERR_TIMEOUT : ESP_ERR_INVALID_STATE));
+        assert(queries == (sms ? 0 : 1) && editor_aborts == previous_aborts + sms);
+        assert(modem_reconnect_pending(modem));
+        modem_close(modem);
+
+        assert(modem_open(&config, &modem) == ESP_OK);
+        assert(modem_sync_startup(modem) == ESP_ERR_TIMEOUT);
+        assert(modem_command(modem, "AT", NULL, 100, NULL, 0, &result) == ESP_ERR_INVALID_STATE);
+        assert(queries == (sms ? 0 : 1) && editor_aborts == previous_aborts + sms);
+        incoming = sms ? "\r\nERROR\r\n" : "\r\n+CMGF: 0\r\nOK\r\n";
+        response_at = elapsed + 500000;
+        scenario = HEALTHY;
+        queries = 0;
+        assert(modem_sync_startup(modem) == ESP_OK);
+        assert(queries == 1 && editor_aborts == previous_aborts + sms);
+        modem_close(modem);
+    }
+    delay_editor_final = false;
+}
+
 static void online_sampling_cases(void)
 {
     modem_t modem = {.config = {.port = 1}};
@@ -518,6 +582,97 @@ static void health_retry_cases(void)
     fallback = true;
 }
 
+enum { SMS_TEXT_CAPACITY = 161, SMS_QUEUE_CAPACITY = 4 };
+typedef struct { char sender[17]; char text[SMS_TEXT_CAPACITY]; } sms_request_t;
+typedef struct {
+    const char *owner;
+    bool configured;
+    unsigned pending_acks, request_head, request_count;
+    sms_request_t requests[SMS_QUEUE_CAPACITY];
+} sms_control_t;
+
+static unsigned sms_replies;
+
+static bool sms_ready(const sms_control_t *sms) { return sms->configured; }
+static void sms_control_start(sms_control_t *sms, modem_t *modem)
+{
+    assert(modem_maintenance_ready(modem));
+    sms->configured = true;
+}
+static void sms_control_disconnect(sms_control_t *sms) { sms->configured = false; }
+static bool sms_sender_allowed(const sms_control_t *sms, const char *sender)
+{
+    return !strcmp(sms->owner, sender);
+}
+static bool command_ok(modem_t *modem, const char *command)
+{
+    modem_result_t result;
+    return modem_command(modem, command, NULL, 100, NULL, 0, &result) == ESP_OK &&
+           result.final == MODEM_FINAL_OK;
+}
+static void sms_command_reply(const sms_control_t *sms, modem_t *modem,
+                              const sms_request_t *request, char *reply)
+{
+    assert(modem && sms_sender_allowed(sms, request->sender) && !strcmp(request->text, "STATUS"));
+    strcpy(reply, "ONLINE");
+}
+static esp_err_t send_reply(modem_t *modem, const char *sender, const char *reply)
+{
+    assert(modem && !strcmp(sender, "+15550101001") && !strcmp(reply, "ONLINE"));
+    ++sms_replies;
+    return ESP_OK;
+}
+static void mbedtls_platform_zeroize(void *buffer, size_t size) { memset(buffer, 0, size); }
+#define CONFIG_ROADHOG_SMS_CONTROL 1
+#include "sms_service.inc"
+#include "modem_init.inc"
+
+static void gnss_reconnect_cases(void)
+{
+    const modem_config_t config = {.port = 1, .tx_pin = 17, .rx_pin = 18, .baud_rate = 115200};
+    modem_t *modem = NULL;
+    sms_control_t sms = {.owner = "+15550101001"};
+    scenario = STATUS_SAMPLE;
+    incoming = "";
+    lte_registered = true;
+    assert(initialize_modem(&config, &modem, &sms));
+    incoming = "\r\nRDY\r\n";
+    response_at = elapsed;
+    assert(modem_poll(modem, 100) == ESP_FAIL);
+    modem_close(modem);
+    modem = NULL;
+    sms_control_disconnect(&sms);
+
+    gps_start_rejected = true;
+    assert(initialize_modem(&config, &modem, &sms));
+    unsigned previous_opens = driver_opens;
+    unsigned previous_starts = gps_start_attempts;
+    for (unsigned pending = 0; pending <= 1; ++pending) {
+        modem_lifecycle_t state = {.health_deadline = MODEM_BOOT_HEALTH_MS};
+        modem_lifecycle_result(&state, true, 0);
+        boot_state = pending ? ESP_OTA_IMG_PENDING_VERIFY : ESP_OTA_IMG_VALID;
+        marks = rollbacks = restarts = 0;
+        lte_status_t lte;
+        gps_status_t gps;
+        const char *data;
+        bool gps_running;
+        assert(sample_modem_status(modem, &lte, &gps, &data, &gps_running));
+        assert(!gps_running && gps == GPS_UNAVAILABLE && lte == LTE_HOME);
+        modem_lifecycle_check_health(&state, MODEM_BOOT_HEALTH_MS - 1, gps_running);
+        assert(state.health_finished == !pending && !marks && !rollbacks);
+        sms.requests[sms.request_head] = (sms_request_t){.sender = "+15550101001", .text = "STATUS"};
+        sms.request_count = sms.pending_acks = 1;
+        sms_control_service(&sms, modem);
+        assert(sms_replies == pending + 1 && sms.configured && !sms.request_count && !sms.pending_acks);
+        assert(driver_opens == previous_opens && state.phase == MODEM_ONLINE);
+        modem_lifecycle_check_health(&state, MODEM_BOOT_HEALTH_MS, gps_running);
+        assert(state.health_finished && !marks && rollbacks == pending && restarts == pending);
+    }
+    assert(gps_start_attempts == previous_starts + 2);
+    modem_close(modem);
+    gps_start_rejected = false;
+}
+
 int main(void)
 {
     run_case(HEALTHY, ESP_OK, 1, 0, 0);
@@ -525,7 +680,7 @@ int main(void)
     run_case(BARE_OK, ESP_ERR_INVALID_STATE, 4, 1, 0);
     run_case(NO_ESCAPE, ESP_ERR_INVALID_STATE, 2, 1, 0);
     run_case(HANGUP_FAILED, ESP_ERR_INVALID_STATE, 3, 1, 1);
-    run_case(FINAL_PROBE_FAILED, ESP_ERR_INVALID_STATE, 5, 1, 1);
+    run_case(FINAL_PROBE_FAILED, ESP_ERR_INVALID_STATE, 4, 1, 1);
     run_case(UART_FAULT, ESP_FAIL, 0, 0, 0);
     run_case(LATE, ESP_OK, 2, 0, 0);
     run_case(TRANSIENT, ESP_OK, 2, 0, 0);
@@ -557,7 +712,9 @@ int main(void)
     lifecycle_cases();
     health_retry_cases();
     reconnect_cases();
+    repeated_reconnect_cases();
     online_sampling_cases();
+    gnss_reconnect_cases();
     worker_handoff_case();
     puts("Modem lifecycle, startup and stale-final regressions, VALID/PENDING health, and private identity capture passed");
 }

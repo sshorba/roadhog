@@ -12,6 +12,9 @@ sed '/^#include "/d' "$root/main/connection_status.c" > "$tmp/connection_status_
 sed -n '/^static modem_final_t probe(/,/^static void cache_sim_number(/{ /^static void cache_sim_number(/!p; }
         /^static bool wait_for_at_boundary(/,/^void app_main(/{ /^void app_main(/!p; }' \
     "$root/main/main.c" > "$tmp/online_status.inc"
+sed -n '/^static bool initialize_modem(/,/^static void modem_disconnected(/{ /^static void modem_disconnected(/!p; }' \
+    "$root/main/main.c" > "$tmp/modem_init.inc"
+sed -n '/^void sms_control_service(/,$p' "$root/main/sms_control.c" > "$tmp/sms_service.inc"
 "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -ffunction-sections -Wl,--gc-sections \
     -DCONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=1 \
     -I "$tmp" -I "$root/main" -I "$root/tests/ota_boot_health" \

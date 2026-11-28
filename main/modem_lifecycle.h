@@ -3,6 +3,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "ota_boot_health.h"
+
 typedef enum {
     MODEM_WAITING,
     MODEM_INITIALIZING,
@@ -16,6 +18,7 @@ typedef struct {
     int64_t health_deadline;
     int64_t health_retry_at;
     unsigned health_errors;
+    ota_health_state_t ota_health;
     bool health_deadline_checked;
     bool health_finished;
     bool health_blocked;

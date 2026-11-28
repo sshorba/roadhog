@@ -105,9 +105,10 @@ UART0 diagnostics, status LEDs and the setup portal start before modem
 initialization. The application task is the only AT UART owner. It attempts
 one prompt reopen after losing an online modem and pauses five seconds between
 failed attempts. A failed LTE registration or a missing GNSS fix does not
-restart an otherwise responsive AT session. A GNSS query error is reported as
-unavailable and retried on the next sample. A confirmed stopped engine is
-restarted in place. The owner gives a late AT final a bounded chance to
+restart an otherwise responsive AT session. The modem comes online once
+AT and SMS routing are ready, even if the GNSS engine repeatedly fails to
+start. A GNSS query error is reported as unavailable and retried on the next
+sample. A confirmed stopped engine is restarted in place. The owner gives a late AT final a bounded chance to
 arrive before reconnecting, while the AT transaction guard stays active.
 
 Reopening UART1 retains the outstanding transaction boundary. The application
@@ -116,8 +117,9 @@ probes. A delayed SMS prompt is canceled with ESC and the cancellation final
 must arrive before normal commands resume. If the final, prompt or reboot
 indication is lost, the application keeps the UART open when possible and
 waits for positive evidence on later attempts. A timer alone cannot clear the
-boundary. In that case SMS and GNSS remain unavailable while local services
-continue. A PPP worker that outlives its waiter retains ownership until it
+boundary. Recovery probes and escape acknowledgements also keep their own
+outstanding final across subsequent retries. While the boundary is unknown,
+SMS and GNSS remain unavailable and local services continue. A PPP worker that outlives its waiter retains ownership until it
 signals completion after cleanup.
 
 A genuine disconnect clears RAM-only SMS deliveries and acknowledgements.
@@ -132,9 +134,12 @@ can finish after the deadline, but its success cannot validate the image.
 Boot-state errors are retried even if the modem is unavailable. Metadata
 errors get up to three attempts, at least a second apart, with a fresh
 rejection budget at the deadline. A successful write is read back before
-completing validation or rebooting for rollback. If metadata remains
-unreadable or no rollback target can be verified, local recovery continues
-with PPP and OTA blocked. No automatic reboot is scheduled in that state.
+completing validation or rebooting for rollback. If an attempted write tears
+the running candidate's record, the app reboots only when it can independently
+read the distinct selected slot's VALID state and verify its image. If
+metadata remains unreadable or no rollback target can be verified, local
+recovery continues with PPP and OTA blocked. No automatic reboot is scheduled
+in that state.
 
 ### Integrating the separate SMS OTA branch
 
@@ -143,9 +148,13 @@ control, component registration and modem/OTA fixture changes together.
 
 1. Keep `sms_control_service` running when direct routing is temporarily
    disabled and `resume_at` is set. Allow its in-place CNMA recovery to run
-   after the AT boundary clears. Gate PPP, the boot reporter and OTA polling
-   on restored routing and ME reconciliation. Escalate to a full disconnect
-   only if the AT transport cannot re-establish its boundary.
+   after the AT boundary clears. In particular, bypass the immediate
+   `!sms_ready` disconnect while a routing retry is armed. Poll passively
+   through its retry interval so a delayed CNMA final can retire the old
+   transaction. Invoke the due SMS retry only on a clean AT boundary. A
+   transport fault or an unresolved boundary at the retry deadline goes
+   through full reconnect. Gate PPP, the boot reporter and OTA polling on
+   restored routing and ME reconciliation.
 2. On an actual reconnect, clear transient delivery and scan state, cancel
    the pending SMS OTA challenge or staged selection, and re-establish and
    verify direct CNMI routing. Reconcile the ME inbox with the existing
@@ -155,10 +164,15 @@ control, component registration and modem/OTA fixture changes together.
    GNSS, SMS routing and boot health are sampled on the returned UART before
    attempting the boot reporter.
 
-Combined regression cases should inject a late CNMA final during in-place
-routing recovery, a stored cancellation across a genuine reconnect, and a
-PPP handoff followed by a fresh boot-reporter iteration. Assert no stale OTA
-selection, duplicate dispatch or journal consumption before the fresh checks.
+The combined regression should arm an OTA request and a durable boot report,
+inject a CNMA failure with a late final, and assert that the in-place retry
+verifies CNMI without reopening UART or the user store. Then simulate a true
+modem reconnect with an owner cancellation in ME. Verify one consumption of
+the stored message, continued owner/user authorization, and no stale OTA
+selection. Complete a PPP handoff and keep the reporter blocked until a new
+iteration verifies boot health, registration, GNSS and SMS routing on the
+returned UART. Verify the report journal is consumed once, at the existing
+submission boundary.
 
 ### Attended verification
 

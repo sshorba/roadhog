@@ -32,7 +32,7 @@ void modem_lifecycle_check_health(modem_lifecycle_t *state, int64_t now, bool he
     }
 
     state->health_deadline_checked = expired;
-    ota_health_result_t result = ota_boot_health_finish(healthy, expired);
+    ota_health_result_t result = ota_boot_health_finish(&state->ota_health, healthy, expired);
     if (result == OTA_HEALTH_COMPLETE || result == OTA_HEALTH_ROLLBACK) {
         state->health_finished = true;
     } else if (result == OTA_HEALTH_RETRY) {

@@ -109,7 +109,7 @@ static bool initialize_modem(const modem_config_t *config, modem_t **modem, sms_
         return false;
     }
     sms_control_start(sms, *modem);
-    return sms_ready(sms) && start_gps(*modem) && modem_maintenance_ready(*modem);
+    return sms_ready(sms) && modem_maintenance_ready(*modem);
 }
 
 static void modem_disconnected(modem_lifecycle_t *lifecycle, modem_t **modem, sms_control_t *sms)
@@ -224,7 +224,7 @@ void app_main(void)
                 portal_bind_sms(&sms);
             }
             now = now_ms();
-            check_boot_health(&lifecycle, now, online && portal_error == ESP_OK);
+            check_boot_health(&lifecycle, now, false);
             if (!online) {
                 if (modem_reconnect_pending(modem)) {
                     // Keep listening across backoff so a late final or RDY is
@@ -236,7 +236,7 @@ void app_main(void)
                 continue;
             }
             modem_lifecycle_result(&lifecycle, true, now);
-            ESP_LOGI(TAG, "Modem online; SMS and GNSS initialization complete");
+            ESP_LOGI(TAG, "Modem online; SMS ready");
             cache_sim_number(modem);
         }
 
@@ -275,9 +275,6 @@ void app_main(void)
                     modem_disconnected(&lifecycle, &modem, &sms);
                 } else if (uart_reopened) {
                     sms_control_resume(&sms, modem);
-                    if (!start_gps(modem)) {
-                        modem_disconnected(&lifecycle, &modem, &sms);
-                    }
                 }
                 continue;
             }

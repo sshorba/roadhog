@@ -2,6 +2,7 @@
 #include <stddef.h>
 
 #include "esp_ota_ops.h"
+#include "esp_image_format.h"
 #include "ota_boot_health.h"
 
 static const esp_partition_t slot_a = {.subtype = ESP_PARTITION_SUBTYPE_APP_OTA_0, .label = "ota_0", .address = 0x10000};
@@ -14,10 +15,12 @@ static esp_err_t peer_status;
 static esp_err_t mark_status;
 static esp_err_t select_status;
 static bool fallback;
+static ota_health_state_t health;
 static unsigned reads, marks, rollbacks, selections, restarts;
 
 static void reset_fixture(void)
 {
+    health = (ota_health_state_t){0};
     running = &slot_b;
     selected_override = NULL;
     running_state = ESP_OTA_IMG_PENDING_VERIFY;
@@ -83,6 +86,16 @@ esp_err_t esp_ota_set_boot_partition(const esp_partition_t *partition)
     return select_status;
 }
 
+esp_err_t esp_image_verify(int mode, const esp_partition_pos_t *position,
+                           esp_image_metadata_t *image)
+{
+    (void)mode;
+    (void)position;
+    (void)image;
+    assert(false); // Missing-record reconciliation is exercised with SDK code.
+    return ESP_FAIL;
+}
+
 void esp_restart(void)
 {
     restarts++;
@@ -91,7 +104,7 @@ void esp_restart(void)
 int main(void)
 {
     reset_fixture();
-    ota_boot_health_finish(true, false);
+    ota_boot_health_finish(&health, true, false);
 #if !defined(CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE)
     assert(reads == 0 && marks == 0 && rollbacks == 0);
     return 0;
@@ -102,54 +115,54 @@ int main(void)
 #endif
 
     reset_fixture();
-    ota_boot_health_finish(false, true);
+    ota_boot_health_finish(&health, false, true);
     assert(marks == 0 && rollbacks == 1);
 
     reset_fixture();
     fallback = false;
-    assert(ota_boot_health_finish(false, true) == OTA_HEALTH_RETRY);
+    assert(ota_boot_health_finish(&health, false, true) == OTA_HEALTH_RETRY);
     assert(marks == 0 && rollbacks == 0);
 
     reset_fixture();
     running = &slot_a;
     running_state = ESP_OTA_IMG_VALID;
-    ota_boot_health_finish(false, true);
+    ota_boot_health_finish(&health, false, true);
     assert(marks == 0 && rollbacks == 0 && selections == 0);
 
     reset_fixture();
     running_status = ESP_ERR_NOT_SUPPORTED;
-    ota_boot_health_finish(true, false);
+    ota_boot_health_finish(&health, true, false);
     assert(marks == 0 && rollbacks == 0 && selections == 0);
 
     reset_fixture();
     running_status = ESP_FAIL;
-    ota_boot_health_finish(true, false);
+    ota_boot_health_finish(&health, true, false);
     assert(marks == 0 && rollbacks == 0 && selections == 0);
 
 #if defined(CONFIG_ROADHOG_OTA_BENCH_BOOT_PEER)
     reset_fixture();
     running = &slot_a;
     mark_status = ESP_FAIL;
-    ota_boot_health_finish(true, false);
+    ota_boot_health_finish(&health, true, false);
     assert(marks == 1 && selections == 0 && restarts == 0);
 
     reset_fixture();
     running = &slot_a;
     running_state = ESP_OTA_IMG_VALID;
-    ota_boot_health_finish(true, false);
+    ota_boot_health_finish(&health, true, false);
     assert(marks == 0 && selections == 1 && restarts == 1);
 
     reset_fixture();
     running = &slot_a;
     running_status = ESP_ERR_NOT_FOUND;
-    ota_boot_health_finish(true, false);
+    ota_boot_health_finish(&health, true, false);
     assert(marks == 0 && selections == 0 && restarts == 0);
 
     reset_fixture();
     running = &slot_a;
     running_state = ESP_OTA_IMG_VALID;
     selected_override = &slot_b;
-    ota_boot_health_finish(true, false);
+    ota_boot_health_finish(&health, true, false);
     assert(selections == 0 && restarts == 0);
 
     // Returning to A after B was invalidated must not select B again.
@@ -157,14 +170,14 @@ int main(void)
     running = &slot_a;
     running_state = ESP_OTA_IMG_VALID;
     peer_status = ESP_OK;
-    ota_boot_health_finish(true, false);
+    ota_boot_health_finish(&health, true, false);
     assert(selections == 0 && restarts == 0);
 
     reset_fixture();
     running = &slot_a;
     running_state = ESP_OTA_IMG_VALID;
     select_status = ESP_FAIL;
-    ota_boot_health_finish(true, false);
+    ota_boot_health_finish(&health, true, false);
     assert(selections == 1 && restarts == 0);
 #endif
 }

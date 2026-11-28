@@ -5,6 +5,7 @@
 #include <stddef.h>
 
 #include "esp_log.h"
+#include "esp_image_format.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
 
@@ -44,7 +45,27 @@ static ota_health_result_t restart_after_rollback(const esp_partition_t *running
     return OTA_HEALTH_ROLLBACK;
 }
 
-ota_health_result_t ota_boot_health_finish(bool healthy, bool expired)
+static ota_health_result_t reconcile_missing_record(const esp_partition_t *running)
+{
+    const esp_partition_t *fallback = esp_ota_get_boot_partition();
+    esp_ota_img_states_t state;
+    if (!fallback || fallback->address == running->address ||
+        esp_ota_get_state_partition(fallback, &state) != ESP_OK || state != ESP_OTA_IMG_VALID) {
+        ESP_LOGW(TAG, "Missing candidate record and no verified VALID fallback");
+        return OTA_HEALTH_RETRY;
+    }
+    esp_partition_pos_t position = {.offset = fallback->address, .size = fallback->size};
+    esp_image_metadata_t image;
+    if (esp_image_verify(ESP_IMAGE_VERIFY_SILENT, &position, &image) != ESP_OK) {
+        ESP_LOGW(TAG, "Selected VALID fallback failed image verification");
+        return OTA_HEALTH_RETRY;
+    }
+    ESP_LOGW(TAG, "Candidate record disappeared after health write; rebooting to VALID fallback");
+    esp_restart();
+    return OTA_HEALTH_ROLLBACK;
+}
+
+ota_health_result_t ota_boot_health_finish(ota_health_state_t *health, bool healthy, bool expired)
 {
     const esp_partition_t *running = esp_ota_get_running_partition();
     if (!running) {
@@ -55,6 +76,9 @@ ota_health_result_t ota_boot_health_finish(bool healthy, bool expired)
     esp_err_t error = esp_ota_get_state_partition(running, &state);
     if (error == ESP_ERR_NOT_SUPPORTED) {
         return OTA_HEALTH_COMPLETE;
+    }
+    if (error == ESP_ERR_NOT_FOUND && health->candidate_write_attempted) {
+        return reconcile_missing_record(running);
     }
     if (error != ESP_OK) {
         // The SDK also returns NOT_FOUND when it cannot read otadata.
@@ -79,6 +103,7 @@ ota_health_result_t ota_boot_health_finish(bool healthy, bool expired)
             ESP_LOGE(TAG, "Startup health decision has no safe OTA metadata target");
             return OTA_HEALTH_RETRY;
         }
+        health->candidate_write_attempted = true;
         error = accept ? esp_ota_mark_app_valid_cancel_rollback() :
                          esp_ota_mark_app_invalid_rollback();
         if (error != ESP_OK) {
@@ -121,8 +146,9 @@ ota_health_result_t ota_boot_health_finish(bool healthy, bool expired)
     return OTA_HEALTH_COMPLETE;
 }
 #else
-ota_health_result_t ota_boot_health_finish(bool healthy, bool expired)
+ota_health_result_t ota_boot_health_finish(ota_health_state_t *health, bool healthy, bool expired)
 {
+    (void)health;
     (void)healthy;
     (void)expired;
     return OTA_HEALTH_COMPLETE;

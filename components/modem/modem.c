@@ -20,6 +20,7 @@ typedef enum {
 
 // The application serializes access to each UART through its sole owner.
 static boundary_t reconnect_boundary[UART_NUM_MAX];
+static bool session_seen[UART_NUM_MAX];
 
 struct modem {
     modem_config_t config;
@@ -76,7 +77,7 @@ static void handle_line(modem_t *modem, transaction_t *transaction)
         }
         return;
     }
-    if (modem->watch_restart &&
+    if ((modem->watch_restart || (modem->ready_session && modem->waiting_for_final)) &&
         (rebooted || !strcmp(line, "NORMAL POWER DOWN") || !strcmp(line, "POWER DOWN"))) {
         ESP_LOGW("modem", "SIM7600 reboot or shutdown detected");
         if (rebooted) {
@@ -272,6 +273,7 @@ esp_err_t modem_open(const modem_config_t *config, modem_t **out)
         return error;
     }
     modem->boundary = reconnect_boundary[config->port];
+    modem->ready_session = session_seen[config->port];
     modem->reconnecting = modem->boundary != BOUNDARY_CLEAR;
     *out = modem;
     return ESP_OK;
@@ -285,6 +287,7 @@ void modem_close(modem_t *modem)
             boundary = modem->awaiting_sms_prompt ? BOUNDARY_PROMPT : BOUNDARY_FINAL;
         }
         reconnect_boundary[modem->config.port] = boundary;
+        session_seen[modem->config.port] = modem->ready_session;
         uart_driver_delete(modem->config.port);
         free(modem);
     }
@@ -437,6 +440,12 @@ static bool command_mode_confirmed(modem_t *modem, bool *ambiguous)
         return false;
     }
     bool retired = modem->waiting_for_final;
+    if (retired && modem->ready_session) {
+        // Recovery cannot retire a probe: its final would be indistinguishable
+        // from a response to the next command on this known AT stream.
+        *ambiguous = true;
+        return false;
+    }
     retire_startup_probe(modem);
 
     if (startup_probe(modem, "AT+CMEE?", "+CMEE:", '2', retired)) {
@@ -489,6 +498,8 @@ static esp_err_t sync_startup(modem_t *modem)
     if (receive(modem, NULL, 20) != ESP_OK || modem->line_length || modem->discard_line) {
         return ESP_ERR_INVALID_STATE;
     }
+    modem->ready_session = true;
+    modem->waiting_for_final = true;
     if (uart_write_bytes(port, "+++", 3) != 3 ||
         uart_wait_tx_done(port, pdMS_TO_TICKS(200)) != ESP_OK) {
         modem->uart_fault = true;
@@ -498,13 +509,11 @@ static esp_err_t sync_startup(modem_t *modem)
 
     modem_result_t result = {0};
     transaction_t escape = {.result = &result};
-    modem->waiting_for_final = true;
     if (receive(modem, &escape, 2000) != ESP_OK || result.final != MODEM_FINAL_OK ||
         !command_mode_confirmed(modem, &ambiguous) || ambiguous) {
         return ESP_ERR_INVALID_STATE;
     }
 
-    modem->ready_session = true;
     // Escape preserves the original data call. End it only after the
     // acknowledged escape and a solicited command-mode payload.
     if (modem_command(modem, "ATH", NULL, 10000, NULL, 0, &result) != ESP_OK ||
@@ -556,6 +565,11 @@ esp_err_t modem_sync_startup(modem_t *modem)
     modem->config.on_notification = notify;
     if (error == ESP_OK) {
         modem->reconnecting = false;
+    } else if (modem->ready_session && modem->waiting_for_final) {
+        // Keep the same quarantine on this handle and on any later reopen.
+        modem->boundary = BOUNDARY_FINAL;
+        modem->waiting_for_final = false;
+        modem->reconnecting = true;
     }
     return error;
 }
