@@ -211,6 +211,32 @@ static void test_direct_delivery_during_cnma_hold(modem_t **modem, sms_control_t
     assert(uart_closes == closes && requests == 1 && !touched_sectors && !selections);
 }
 
+static void test_delivery_during_failed_cnma(modem_t **modem, sms_control_t *sms,
+                                             online_service_t *service)
+{
+    unsigned closes = uart_closes;
+    fail_ack = deliver_during_ack = true;
+    pdu_command(sms, OWNER, "OTA STATUS", 0);
+    drive_online(modem, sms, service);
+    assert(!deliver_during_ack && acks == 1 && !nacks && modem_busy);
+    assert(!sms->configured && sms->resume_at && sms->routing_recovery);
+    assert(!sms->pending_acks && sms->pending_nacks == 1 && !sms->request_count);
+
+    late_final = true;
+    drive_online(modem, sms, service);
+    assert(!modem_busy && sms->resume_at && sms->pending_nacks == 1 && !nacks);
+
+    fail_ack = false;
+    clock_adjustment += INT64_C(5100000);
+    drive_online(modem, sms, service);
+    assert(sms->configured && !sms->resume_at && !sms->routing_recovery && !sms->storage_pending);
+    assert(acks == 1 && nacks == 1 && nacks_at_direct_restore == 1);
+    assert(!sms->pending_nacks && !sms->request_count);
+    drive_online(modem, sms, service);
+    assert(acks == 1 && nacks == 1 && uart_closes == closes);
+    assert(!sent && !requests && !queued && !challenge.expires && !staged.install && !selections);
+}
+
 static void test_diagnostic_handoff(modem_t **modem, sms_control_t *sms, online_service_t *service)
 {
     bool store_at_close = is_case("sms-diagnostic-storage");
@@ -262,6 +288,8 @@ static void test_integrated_service(const modem_config_t *config, sms_control_t 
         test_diagnostic_handoff(&modem, sms, &service);
     } else if (is_case("sms-integration-cnma-complete") || is_case("sms-integration-cnma-truncated")) {
         test_direct_delivery_during_cnma_hold(&modem, sms, &service);
+    } else if (is_case("sms-integration-cnma-in-flight")) {
+        test_delivery_during_failed_cnma(&modem, sms, &service);
     } else if (is_case("sms-integration-routing")) {
         test_integrated_routing(&modem, sms, &service);
     } else {

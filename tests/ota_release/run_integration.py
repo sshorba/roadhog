@@ -38,7 +38,7 @@ CASES = (
     "sms-wrong-target", "sms-legacy", "sms-incompatible",
     "sms-supported-cnmi", "sms-cnmi-readback", "sms-me-full", "sms-stored-cancel", "sms-stored-fifo", "sms-late-cancel",
     "sms-incomplete-staged", "sms-overflow", "sms-confirm-overflow", "sms-pre-prompt-retry", "sms-no-final",
-    "sms-integration-cnma-complete", "sms-integration-cnma-truncated",
+    "sms-integration-cnma-complete", "sms-integration-cnma-truncated", "sms-integration-cnma-in-flight",
     "sms-integration-routing", "sms-integration-boot-report", "sms-integration-rollback-report",
     "sms-cancel-delete-late", "sms-status-delete-failed", "sms-cnma-nack-recovery", "sms-cnma-ack-recovery", "sms-truncated-header",
 )

@@ -188,7 +188,7 @@ static int psa_mac_compute(mbedtls_svc_key_id_t id, int algorithm, const uint8_t
 enum { MAX_PDU_BYTES = 190 };
 static const char hex[] = "0123456789ABCDEF";
 static const char *SMS_TAG = "sms";
-static bool fail_ack, fail_nack;
+static bool fail_ack, fail_nack, deliver_during_ack;
 static unsigned nacks, forbidden_cnmi, generic_status_replies;
 static unsigned acks_at_direct_restore, nacks_at_direct_restore;
 
@@ -258,6 +258,14 @@ static bool command_ok(modem_t *modem, const char *command)
     }
     assert(!strcmp(command, "AT+CNMA"));
     ++acks;
+    if (deliver_during_ack) {
+        assert(fail_ack && fixture_sms->configured && !fixture_sms->resume_at);
+        assert(fixture_sms->request_count == 1 && !fixture_sms->pending_acks);
+        deliver_during_ack = false;
+        pdu_command(fixture_sms, OWNER, "OTA CHECK", 0);
+        assert(fixture_sms->request_count == 2 && fixture_sms->pending_acks == 1);
+        routing_reset = modem_busy = true;
+    }
     if (fail_ack && (is_case("sms-cnma-ack-recovery") || is_case("sms-integration-routing") ||
                      is_case("sms-integration-cnma-complete") || is_case("sms-integration-cnma-truncated"))) {
         routing_reset = modem_busy = true;
