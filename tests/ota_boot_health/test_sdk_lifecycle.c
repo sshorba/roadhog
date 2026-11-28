@@ -229,6 +229,40 @@ static void test_torn_candidate_write(bool accept)
     memcpy(sectors, before, sizeof(before));
 }
 
+static void test_invalid_candidate_fallback(void)
+{
+    ota_health_state_t fresh = {0};
+    unsigned previous_restarts = restarts;
+    unsigned previous_verifications = image_verifications;
+    // Discover INVALID on a later poll, without trusting an earlier decision.
+    assert(esp_ota_mark_app_invalid_rollback() == ESP_OK);
+    expect_state(slot_b, ESP_OTA_IMG_INVALID);
+    assert(running == &apps[slot_b]);
+
+    esp_ota_select_entry_t valid_record, nonvalid_record;
+    memcpy(&valid_record, sectors, sizeof(valid_record));
+    nonvalid_record = valid_record;
+    nonvalid_record.ota_state = ESP_OTA_IMG_NEW;
+    memcpy(sectors, &nonvalid_record, sizeof(nonvalid_record));
+    assert(esp_ota_get_boot_partition() == &apps[slot_a]);
+    assert(selector_finish(&fresh, true, true) == OTA_HEALTH_RETRY);
+    assert(restarts == previous_restarts && image_verifications == previous_verifications);
+    expect_state(slot_b, ESP_OTA_IMG_INVALID);
+
+    memcpy(sectors, &valid_record, sizeof(valid_record));
+    expect_state(slot_a, ESP_OTA_IMG_VALID);
+    fallback_image_bad = true;
+    assert(selector_finish(&fresh, true, true) == OTA_HEALTH_RETRY);
+    assert(restarts == previous_restarts && image_verifications == previous_verifications + 1);
+    expect_state(slot_b, ESP_OTA_IMG_INVALID);
+
+    fallback_image_bad = false;
+    assert(selector_finish(&fresh, true, true) == OTA_HEALTH_ROLLBACK);
+    assert(restarts == previous_restarts + 1 && image_verifications == previous_verifications + 2);
+    assert(!fresh.candidate_write_attempted);
+    expect_state(slot_b, ESP_OTA_IMG_INVALID);
+}
+
 int main(void)
 {
     ota_health_state_t health = {0};
@@ -279,13 +313,16 @@ int main(void)
     test_torn_candidate_write(true);
     test_torn_candidate_write(false);
     assert(image_verifications == 4);
-    reject_finish(&health, true, false);
-    assert(restarts == 4);
+    memcpy(before, sectors, sizeof(before));
+    test_invalid_candidate_fallback();
+    memcpy(sectors, before, sizeof(before));
+    assert(reject_finish(&health, true, false) == OTA_HEALTH_ROLLBACK);
+    assert(restarts == 5 && image_verifications == 7);
     expect_state(slot_b, ESP_OTA_IMG_INVALID);
 
     boot_slot(slot_a);
     expect_state(slot_a, ESP_OTA_IMG_VALID);
     selector_finish(&health, true, false);
-    assert(restarts == 4);
+    assert(restarts == 5);
     puts("ESP-IDF 6.1.1 host lifecycle: peer and active candidate metadata faults, VALID A, rejected B, return to A");
 }

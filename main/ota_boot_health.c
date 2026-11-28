@@ -36,31 +36,31 @@ static void boot_untried_peer(void)
 
 static ota_health_result_t restart_after_rollback(const esp_partition_t *running)
 {
-    const esp_partition_t *selected = esp_ota_get_boot_partition();
-    if (!selected || selected->address == running->address) {
-        ESP_LOGE(TAG, "Rollback destination could not be verified");
-        return OTA_HEALTH_RETRY;
-    }
-    esp_restart();
-    return OTA_HEALTH_ROLLBACK;
-}
-
-static ota_health_result_t reconcile_missing_record(const esp_partition_t *running)
-{
     const esp_partition_t *fallback = esp_ota_get_boot_partition();
     esp_ota_img_states_t state;
-    if (!fallback || fallback->address == running->address ||
-        esp_ota_get_state_partition(fallback, &state) != ESP_OK || state != ESP_OTA_IMG_VALID) {
-        ESP_LOGW(TAG, "Missing candidate record and no verified VALID fallback");
+    if (!fallback || fallback->address == running->address) {
+        ESP_LOGW(TAG, "Rollback blocked: no distinct boot slot selected");
+        return OTA_HEALTH_RETRY;
+    }
+    esp_err_t error = esp_ota_get_state_partition(fallback, &state);
+    if (error != ESP_OK) {
+        ESP_LOGW(TAG, "Rollback blocked: cannot read %s OTA state: %s",
+                 fallback->label, esp_err_to_name(error));
+        return OTA_HEALTH_RETRY;
+    }
+    if (state != ESP_OTA_IMG_VALID) {
+        ESP_LOGW(TAG, "Rollback blocked: selected slot %s is not VALID", fallback->label);
         return OTA_HEALTH_RETRY;
     }
     esp_partition_pos_t position = {.offset = fallback->address, .size = fallback->size};
     esp_image_metadata_t image;
-    if (esp_image_verify(ESP_IMAGE_VERIFY_SILENT, &position, &image) != ESP_OK) {
-        ESP_LOGW(TAG, "Selected VALID fallback failed image verification");
+    error = esp_image_verify(ESP_IMAGE_VERIFY_SILENT, &position, &image);
+    if (error != ESP_OK) {
+        ESP_LOGW(TAG, "Rollback blocked: %s image verification failed: %s",
+                 fallback->label, esp_err_to_name(error));
         return OTA_HEALTH_RETRY;
     }
-    ESP_LOGW(TAG, "Candidate record disappeared after health write; rebooting to VALID fallback");
+    ESP_LOGW(TAG, "Rebooting to verified VALID fallback %s", fallback->label);
     esp_restart();
     return OTA_HEALTH_ROLLBACK;
 }
@@ -78,7 +78,7 @@ ota_health_result_t ota_boot_health_finish(ota_health_state_t *health, bool heal
         return OTA_HEALTH_COMPLETE;
     }
     if (error == ESP_ERR_NOT_FOUND && health->candidate_write_attempted) {
-        return reconcile_missing_record(running);
+        return restart_after_rollback(running);
     }
     if (error != ESP_OK) {
         // The SDK also returns NOT_FOUND when it cannot read otadata.

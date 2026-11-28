@@ -123,6 +123,11 @@ const esp_partition_t *esp_ota_get_boot_partition(void)
 }
 esp_err_t esp_ota_get_state_partition(const esp_partition_t *part, esp_ota_img_states_t *state)
 {
+    if (part == &fallback_slot) {
+        assert(fallback);
+        *state = ESP_OTA_IMG_VALID;
+        return ESP_OK;
+    }
     assert(part == &boot_slot);
     if (read_failures) {
         --read_failures;
@@ -135,11 +140,9 @@ bool esp_ota_check_rollback_is_possible(void) { return fallback; }
 esp_err_t esp_image_verify(int mode, const esp_partition_pos_t *position,
                            esp_image_metadata_t *image)
 {
-    (void)mode;
-    (void)position;
-    (void)image;
-    assert(false);
-    return ESP_FAIL;
+    assert(fallback && mode == ESP_IMAGE_VERIFY_SILENT && image);
+    assert(position->offset == fallback_slot.address && position->size == fallback_slot.size);
+    return ESP_OK;
 }
 void esp_restart(void) { ++restarts; }
 esp_err_t esp_ota_mark_app_valid_cancel_rollback(void)

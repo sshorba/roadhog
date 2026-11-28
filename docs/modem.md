@@ -134,9 +134,10 @@ can finish after the deadline, but its success cannot validate the image.
 Boot-state errors are retried even if the modem is unavailable. Metadata
 errors get up to three attempts, at least a second apart, with a fresh
 rejection budget at the deadline. A successful write is read back before
-completing validation or rebooting for rollback. If an attempted write tears
-the running candidate's record, the app reboots only when it can independently
-read the distinct selected slot's VALID state and verify its image. If
+completing validation or rebooting for rollback. For either an INVALID running
+candidate or a candidate record lost during an attempted write, the app
+reboots only when it can independently read the distinct selected slot's
+VALID state and verify its image. If
 metadata remains unreadable or no rollback target can be verified, local
 recovery continues with PPP and OTA blocked. No automatic reboot is scheduled
 in that state.
@@ -153,8 +154,11 @@ control, component registration and modem/OTA fixture changes together.
    through its retry interval so a delayed CNMA final can retire the old
    transaction. Invoke the due SMS retry only on a clean AT boundary. A
    transport fault or an unresolved boundary at the retry deadline goes
-   through full reconnect. Gate PPP, the boot reporter and OTA polling on
-   restored routing and ME reconciliation.
+   through full reconnect. Gate PPP, OTA staging and selection, and boot
+   report submission on restored routing and ME reconciliation. Move pending
+   OTA expiry and retirement out of the portion of `ota_update_poll` gated
+   on SMS readiness. Keep expiry running through the hold and preserve local
+   serial recovery as soon as the AT stream has a clean boundary.
 2. On an actual reconnect, clear transient delivery and scan state, cancel
    the pending SMS OTA challenge or staged selection, and re-establish and
    verify direct CNMI routing. Reconcile the ME inbox with the existing
@@ -166,7 +170,9 @@ control, component registration and modem/OTA fixture changes together.
 
 The combined regression should arm an OTA request and a durable boot report,
 inject a CNMA failure with a late final, and assert that the in-place retry
-verifies CNMI without reopening UART or the user store. Then simulate a true
+verifies CNMI without reopening UART or the user store. Cross the OTA
+confirmation deadline while the routing retry is armed and verify that old
+work expires without PPP, staging, or a boot report. Then simulate a true
 modem reconnect with an owner cancellation in ME. Verify one consumption of
 the stored message, continued owner/user authorization, and no stale OTA
 selection. Complete a PPP handoff and keep the reporter blocked until a new
