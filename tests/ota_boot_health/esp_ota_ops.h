@@ -2,6 +2,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 
 typedef int esp_err_t;
 enum { ESP_OK, ESP_FAIL, ESP_ERR_NOT_FOUND, ESP_ERR_NOT_SUPPORTED, ESP_ERR_INVALID_ARG,
@@ -31,3 +32,5 @@ esp_err_t esp_ota_mark_app_valid_cancel_rollback(void);
 esp_err_t esp_ota_mark_app_invalid_rollback(void);
 esp_err_t esp_ota_mark_app_invalid_rollback_and_reboot(void);
 esp_err_t esp_ota_set_boot_partition(const esp_partition_t *partition);
+uint8_t esp_ota_get_app_partition_count(void);
+esp_err_t esp_partition_read(const esp_partition_t *partition, size_t offset, void *data, size_t size);

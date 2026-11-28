@@ -142,6 +142,16 @@ metadata remains unreadable or no rollback target can be verified, local
 recovery continues with PPP and OTA blocked. No automatic reboot is scheduled
 in that state.
 
+Before fresh rejection, the application resolves the peer from the same two
+OTA records ESP-IDF 6.1.1 uses. It checks the peer's record and verifies the
+image before writing INVALID to the current candidate. Rejection leaves both
+records unchanged if that gate fails. These checks run in the application
+and do not form an atomic transaction with flash or the bootloader. Power
+loss before the write leaves the candidate pending. On the next boot, the
+stock bootloader can mark that pending image ABORTED and select another
+image under its own rules. A power loss during the write can tear the current
+record. A reset in either case is outside the application's restart gate.
+
 ### Integrating the separate SMS OTA branch
 
 When integrating PR #20, reconcile the overlapping application loop, SMS

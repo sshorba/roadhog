@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "bootloader_common.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_image_format.h"
@@ -18,12 +19,6 @@ typedef struct {
     esp_partition_pos_t ota_info, factory;
     unsigned app_count;
 } bootloader_state_t;
-typedef struct {
-    uint32_t ota_seq;
-    uint8_t seq_label[20];
-    uint32_t ota_state, crc;
-} esp_ota_select_entry_t;
-
 static const char *TAG = "ota-sdk-test";
 static const esp_partition_t apps[slot_count] = {
     {ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, "ota_0", 0x10000, 0x400000, FLASH_SECTOR_SIZE},
@@ -75,7 +70,7 @@ static const esp_partition_t *find_default_boot_partition(void)
     return &apps[slot_a];
 }
 
-static unsigned esp_ota_get_app_partition_count(void)
+uint8_t esp_ota_get_app_partition_count(void)
 {
     return slot_count;
 }
@@ -103,6 +98,18 @@ static const esp_partition_t *read_otadata(esp_ota_select_entry_t entries[2])
     }
     bootloader_common_read_otadata(&layout.ota_info, entries);
     return &metadata;
+}
+
+static bool peer_read_fails;
+
+esp_err_t esp_partition_read(const esp_partition_t *partition, size_t offset, void *data, size_t size)
+{
+    assert(partition == &metadata && offset + size <= sizeof(sectors));
+    if (peer_read_fails && offset == 0) {
+        return ESP_FAIL;
+    }
+    memcpy(data, sectors + offset, size);
+    return ESP_OK;
 }
 
 static esp_err_t esp_partition_erase_range(const esp_partition_t *partition, size_t offset, size_t size)
@@ -229,6 +236,53 @@ static void test_torn_candidate_write(bool accept)
     memcpy(sectors, before, sizeof(before));
 }
 
+static void expect_fresh_rejection_blocked(void)
+{
+    ota_health_state_t fresh = {0};
+    uint8_t before[sizeof(sectors)];
+    memcpy(before, sectors, sizeof(before));
+    unsigned previous_restarts = restarts;
+    expect_state(slot_b, ESP_OTA_IMG_PENDING_VERIFY);
+    assert(esp_ota_get_boot_partition() == &apps[slot_b]);
+    assert(selector_finish(&fresh, false, true) == OTA_HEALTH_RETRY);
+    assert(!fresh.candidate_write_attempted && restarts == previous_restarts);
+    assert(!memcmp(before, sectors, sizeof(before)));
+    expect_state(slot_b, ESP_OTA_IMG_PENDING_VERIFY);
+    assert(esp_ota_get_boot_partition() == &apps[slot_b]);
+}
+
+static void test_prevalidation_blocks_unsafe_peer(void)
+{
+    esp_ota_select_entry_t valid_record, changed;
+    memcpy(&valid_record, sectors, sizeof(valid_record));
+    changed = valid_record;
+    changed.ota_state = ESP_OTA_IMG_NEW;
+    memcpy(sectors, &changed, sizeof(changed));
+    assert(esp_ota_check_rollback_is_possible()); // SDK eligibility is weaker.
+    expect_fresh_rejection_blocked();
+
+    changed.ota_state = ESP_OTA_IMG_INVALID;
+    memcpy(sectors, &changed, sizeof(changed));
+    expect_fresh_rejection_blocked();
+
+    memset(sectors, 0xff, sizeof(changed));
+    expect_fresh_rejection_blocked();
+
+    changed = valid_record;
+    changed.crc ^= 1;
+    memcpy(sectors, &changed, sizeof(changed));
+    expect_fresh_rejection_blocked();
+
+    memcpy(sectors, &valid_record, sizeof(valid_record));
+    peer_read_fails = true;
+    expect_fresh_rejection_blocked();
+    peer_read_fails = false;
+
+    fallback_image_bad = true;
+    expect_fresh_rejection_blocked();
+    fallback_image_bad = false;
+}
+
 static void test_invalid_candidate_fallback(void)
 {
     ota_health_state_t fresh = {0};
@@ -310,19 +364,23 @@ int main(void)
     boot_slot(slot_b);
     expect_state(slot_b, ESP_OTA_IMG_PENDING_VERIFY);
     assert(esp_ota_check_rollback_is_possible());
+    test_prevalidation_blocks_unsafe_peer();
+    assert(image_verifications == 1);
     test_torn_candidate_write(true);
     test_torn_candidate_write(false);
-    assert(image_verifications == 4);
+    assert(image_verifications == 6);
     memcpy(before, sectors, sizeof(before));
     test_invalid_candidate_fallback();
     memcpy(sectors, before, sizeof(before));
     assert(reject_finish(&health, true, false) == OTA_HEALTH_ROLLBACK);
-    assert(restarts == 5 && image_verifications == 7);
+    assert(restarts == 5 && image_verifications == 10);
+    assert(!memcmp(before, sectors, FLASH_SECTOR_SIZE));
+    assert(esp_ota_get_boot_partition() == &apps[slot_a]);
     expect_state(slot_b, ESP_OTA_IMG_INVALID);
 
     boot_slot(slot_a);
     expect_state(slot_a, ESP_OTA_IMG_VALID);
     selector_finish(&health, true, false);
     assert(restarts == 5);
-    puts("ESP-IDF 6.1.1 host lifecycle: peer and active candidate metadata faults, VALID A, rejected B, return to A");
+    puts("ESP-IDF 6.1.1 host lifecycle: pre-write rollback gate, peer and active metadata faults, VALID A, rejected B, return to A");
 }

@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "bootloader_common.h"
 #include "esp_ota_ops.h"
 #include "esp_image_format.h"
 #include "ota_boot_health.h"
@@ -136,7 +137,44 @@ esp_err_t esp_ota_get_state_partition(const esp_partition_t *part, esp_ota_img_s
     *state = boot_state;
     return ESP_OK;
 }
-bool esp_ota_check_rollback_is_possible(void) { return fallback; }
+static const esp_partition_t ota_metadata = {.erase_size = 4096};
+
+const esp_partition_t *esp_partition_find_first(int type, int subtype, const char *label)
+{
+    assert(!label);
+    if (type == ESP_PARTITION_TYPE_DATA) {
+        assert(subtype == ESP_PARTITION_SUBTYPE_DATA_OTA);
+        return &ota_metadata;
+    }
+    assert(type == ESP_PARTITION_TYPE_APP && (subtype == boot_slot.subtype || subtype == fallback_slot.subtype));
+    return subtype == boot_slot.subtype ? &boot_slot : &fallback_slot;
+}
+
+uint8_t esp_ota_get_app_partition_count(void) { return 2; }
+
+esp_err_t esp_partition_read(const esp_partition_t *partition, size_t offset, void *data, size_t size)
+{
+    assert(partition == &ota_metadata && size == sizeof(esp_ota_select_entry_t));
+    assert(offset == 0 || offset == ota_metadata.erase_size);
+    esp_ota_select_entry_t *record = data;
+    *record = (esp_ota_select_entry_t){
+        .ota_seq = offset ? 2 : 3,
+        .ota_state = offset ? fallback ? ESP_OTA_IMG_VALID : ESP_OTA_IMG_INVALID : boot_state,
+    };
+    return ESP_OK;
+}
+
+bool bootloader_common_ota_select_valid(const esp_ota_select_entry_t *record)
+{
+    return record->ota_state == ESP_OTA_IMG_VALID;
+}
+
+int bootloader_common_get_active_otadata(esp_ota_select_entry_t *records)
+{
+    assert(records[0].ota_state == ESP_OTA_IMG_PENDING_VERIFY);
+    return 0;
+}
+
 esp_err_t esp_image_verify(int mode, const esp_partition_pos_t *position,
                            esp_image_metadata_t *image)
 {
