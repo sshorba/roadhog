@@ -152,43 +152,31 @@ stock bootloader can mark that pending image ABORTED and select another
 image under its own rules. A power loss during the write can tear the current
 record. A reset in either case is outside the application's restart gate.
 
-### Integrating the separate SMS OTA branch
+### SMS routing recovery and OTA
 
-When integrating PR #20, reconcile the overlapping application loop, SMS
-control, component registration and modem/OTA fixture changes together.
+After a direct SMS acknowledgement fails, the application keeps the same UART
+and allows a late final to drain through the scheduled routing retry. The
+retry verifies direct CNMI routing before draining the ME inbox. A UART fault
+or a final that still has not arrived at the bounded retry moves the session
+into modem reconnect. A real reconnect clears transient delivery state and
+cancels in-memory OTA work. It retains the SMS authorization store and the
+durable boot-report journal. ME messages are consumed before dispatch.
 
-1. Keep `sms_control_service` running when direct routing is temporarily
-   disabled and `resume_at` is set. Allow its in-place CNMA recovery to run
-   after the AT boundary clears. In particular, bypass the immediate
-   `!sms_ready` disconnect while a routing retry is armed. Poll passively
-   through its retry interval so a delayed CNMA final can retire the old
-   transaction. Invoke the due SMS retry only on a clean AT boundary. A
-   transport fault or an unresolved boundary at the retry deadline goes
-   through full reconnect. Gate PPP, OTA staging and selection, and boot
-   report submission on restored routing and ME reconciliation. Move pending
-   OTA expiry and retirement out of the portion of `ota_update_poll` gated
-   on SMS readiness. Keep expiry running through the hold and preserve local
-   serial recovery as soon as the AT stream has a clean boundary.
-2. On an actual reconnect, clear transient delivery and scan state, cancel
-   the pending SMS OTA challenge or staged selection, and re-establish and
-   verify direct CNMI routing. Reconcile the ME inbox with the existing
-   consume-before-dispatch rule. Keep the authorization store and durable
-   boot-report journal.
-3. After PPP returns, restart at the top of the service loop so registration,
-   GNSS, SMS routing and boot health are sampled on the returned UART before
-   attempting the boot reporter.
+OTA deadlines continue to expire while routing is held or the modem is
+offline. During a routing hold, PPP, staging, boot selection and boot-report
+submission wait for routing and ME reconciliation. The UART0 modem
+maintenance console can resume when the AT transaction boundary is clean.
+After PPP, the next service iteration samples the returned UART and checks
+registration, GNSS, routing and boot health before submitting a report.
+A report can be consumed once, at the existing SMS submission boundary.
 
-The combined regression should arm an OTA request and a durable boot report,
-inject a CNMA failure with a late final, and assert that the in-place retry
-verifies CNMI without reopening UART or the user store. Cross the OTA
-confirmation deadline while the routing retry is armed and verify that old
-work expires without PPP, staging, or a boot report. Then simulate a true
-modem reconnect with an owner cancellation in ME. Verify one consumption of
-the stored message, continued owner/user authorization, and no stale OTA
-selection. Complete a PPP handoff and keep the reporter blocked until a new
-iteration verifies boot health, registration, GNSS and SMS routing on the
-returned UART. Verify the report journal is consumed once, at the existing
-submission boundary.
+The localhost integration suite drives the production service iteration
+through a late CNMA final, deadline expiry while routing recovery is armed,
+a stored owner cancellation after a modem reconnect, and success and rollback
+reports after a fresh post-PPP sample. The SDK lifecycle suite exercises both
+rollback directions and refuses two valid-CRC records that map to the same
+slot. The fixtures model modem, flash and power events. The physical timing
+and rollback behavior require attended testing.
 
 ### Attended verification
 

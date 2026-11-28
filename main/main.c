@@ -11,9 +11,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "ota_boot_health.h"
-#if defined(ROADHOG_SMS_OTA_DESCRIPTOR) || defined(CONFIG_ROADHOG_OTA_SMS_BENCH)
 #include "ota_report.h"
-#endif
 #include "ota_update.h"
 #include "portal.h"
 #include "provisioning.h"
@@ -159,6 +157,103 @@ static bool sample_modem_status(modem_t *modem, lte_status_t *lte, gps_status_t 
     return probe(modem, "AT+CSQ", "+CSQ:") != MODEM_FINAL_NONE && wait_for_at_boundary(modem);
 }
 
+typedef struct {
+    modem_lifecycle_t *lifecycle;
+    const modem_config_t *config;
+    bool portal_ready;
+    bool network_ready;
+    bool diagnostic_pending;
+    int64_t diagnostic_at;
+} online_service_t;
+
+static bool poll_maintenance(modem_t **modem)
+{
+#ifdef CONFIG_ROADHOG_OTA_UPDATE_BENCH
+    if (modem_maintenance_ready(*modem)) {
+        *modem = ota_maintenance_poll(*modem);
+    }
+#endif
+    return *modem && modem_poll(*modem, 250) == ESP_OK;
+}
+
+static bool sms_work_ready(const sms_control_t *sms)
+{
+    return !sms->routing_recovery && !sms->storage_pending && !sms->request_count &&
+           !sms->pending_acks && !sms->pending_nacks && !sms->delivery_fault && !sms->expected_tpdu;
+}
+
+static bool service_online_modem(modem_t **modem, sms_control_t *sms, online_service_t *service)
+{
+#ifdef CONFIG_ROADHOG_OTA_SMS_BENCH
+    ota_sms_tick();
+#endif
+    // Leave the owner on the same UART while a CNMA final may still arrive.
+    if (sms->resume_at && esp_timer_get_time() < sms->resume_at) {
+        return poll_maintenance(modem);
+    }
+
+    lte_status_t lte;
+    gps_status_t gps;
+    const char *data;
+    bool gps_running;
+    if (!sample_modem_status(*modem, &lte, &gps, &data, &gps_running)) {
+        return false;
+    }
+    bool registered = lte == LTE_HOME || lte == LTE_ROAMING;
+    portal_set_status(lte, data, gps);
+    ESP_LOGI(TAG, "LTE: %s, data context: %s, GPS: %s", lte_label(lte), data, gps_label(gps));
+    status_led_set_connections(true, registered, gps == GPS_FIX);
+
+    sms_control_service(sms, *modem);
+    if (provisioning_state() == PROVISION_FACTORY && registered) {
+        sms_owner_verification_service(*modem);
+    }
+    if (sms->resume_at) {
+        return poll_maintenance(modem);
+    }
+    if (!wait_for_at_boundary(*modem) || !sms_ready(sms)) {
+        return false;
+    }
+    bool routing_ready = !sms->routing_recovery && !sms->storage_pending;
+    check_boot_health(service->lifecycle, now_ms(), gps_running && routing_ready && service->portal_ready);
+    if (!service->lifecycle->health_finished || !sms_work_ready(sms)) {
+        return poll_maintenance(modem);
+    }
+
+#if defined(CONFIG_ROADHOG_LTE_DIAGNOSTIC) && !defined(CONFIG_ROADHOG_OTA_UPDATE_BENCH)
+    if (service->diagnostic_pending && esp_timer_get_time() >= service->diagnostic_at) {
+        service->diagnostic_pending = false;
+        if (registered) {
+            ESP_LOGI(TAG, "LTE registration confirmed: %s", lte_label(lte));
+            bool uart_reopened;
+            *modem = lte_diagnostic_run(*modem, service->config, &uart_reopened);
+            if (*modem && uart_reopened) {
+                sms_control_resume(sms, *modem);
+            }
+            // Re-sample the restored UART before attempting a boot report.
+            return *modem != NULL;
+        }
+        ESP_LOGW(TAG, "LTE diagnostic skipped at deadline: %s", lte_label(lte));
+    }
+#endif
+#if defined(CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE) && defined(CONFIG_ROADHOG_SMS_CONTROL)
+    if (gps != GPS_UNAVAILABLE && registered) {
+        ota_sms_report_boot(sms, *modem);
+        if (!modem_maintenance_ready(*modem)) {
+            return false;
+        }
+        if (!sms_work_ready(sms)) {
+            return poll_maintenance(modem);
+        }
+    }
+#endif
+#ifdef CONFIG_ROADHOG_OTA_UPDATE_BENCH
+    *modem = service->network_ready ? ota_update_poll(*modem, service->config, sms) :
+                                      ota_maintenance_poll(*modem);
+#endif
+    return *modem && modem_poll(*modem, 5000) == ESP_OK;
+}
+
 void app_main(void)
 {
     static sms_control_t sms;
@@ -193,10 +288,16 @@ void app_main(void)
     portal_set_status(LTE_UNKNOWN, NULL, GPS_UNAVAILABLE);
     ESP_LOGI(TAG, "SIM7600 UART1 TX=17 RX=18 baud=115200");
 
+    online_service_t online_service = {
+        .lifecycle = &lifecycle,
+        .config = &config,
+        .portal_ready = portal_error == ESP_OK,
+        .network_ready = network_error == ESP_OK,
+    };
 #if defined(CONFIG_ROADHOG_LTE_DIAGNOSTIC) && !defined(CONFIG_ROADHOG_OTA_UPDATE_BENCH)
-    bool diagnostic_pending = network_error == ESP_OK && provisioning_apn() != NULL;
-    const int64_t diagnostic_at = esp_timer_get_time() + CONFIG_ROADHOG_LTE_DELAY * 1000000LL;
-    if (diagnostic_pending) {
+    online_service.diagnostic_pending = online_service.network_ready && provisioning_apn() != NULL;
+    online_service.diagnostic_at = esp_timer_get_time() + CONFIG_ROADHOG_LTE_DELAY * 1000000LL;
+    if (online_service.diagnostic_pending) {
         ESP_LOGI(TAG, "LTE diagnostic scheduled in %d seconds", CONFIG_ROADHOG_LTE_DELAY);
     } else {
         ESP_LOGE(TAG, "LTE diagnostic unavailable: network or provisioning is not ready");
@@ -209,6 +310,9 @@ void app_main(void)
             check_boot_health(&lifecycle, now, false);
         }
         if (lifecycle.phase != MODEM_ONLINE) {
+#ifdef CONFIG_ROADHOG_OTA_SMS_BENCH
+            ota_sms_tick();
+#endif
 #ifdef CONFIG_ROADHOG_LTE_DIAGNOSTIC
             if (lte_session_owns_uart()) {
                 vTaskDelay(pdMS_TO_TICKS(250));
@@ -240,67 +344,7 @@ void app_main(void)
             cache_sim_number(modem);
         }
 
-        lte_status_t lte;
-        gps_status_t gps;
-        const char *data;
-        bool gps_running;
-        if (!sample_modem_status(modem, &lte, &gps, &data, &gps_running)) {
-            modem_disconnected(&lifecycle, &modem, &sms);
-            continue;
-        }
-        check_boot_health(&lifecycle, now_ms(),
-                          gps_running && sms_ready(&sms) && portal_error == ESP_OK);
-        portal_set_status(lte, data, gps);
-        ESP_LOGI(TAG, "LTE: %s, data context: %s, GPS: %s",
-                 lte_label(lte), data, gps_label(gps));
-        status_led_set_connections(true,
-                                   lte == LTE_HOME || lte == LTE_ROAMING, gps == GPS_FIX);
-
-        sms_control_service(&sms, modem);
-        if (provisioning_state() == PROVISION_FACTORY && (lte == LTE_HOME || lte == LTE_ROAMING)) {
-            sms_owner_verification_service(modem);
-        }
-        if (!wait_for_at_boundary(modem) || !sms_ready(&sms)) {
-            modem_disconnected(&lifecycle, &modem, &sms);
-            continue;
-        }
-#if defined(CONFIG_ROADHOG_LTE_DIAGNOSTIC) && !defined(CONFIG_ROADHOG_OTA_UPDATE_BENCH)
-        if (lifecycle.health_finished && diagnostic_pending && esp_timer_get_time() >= diagnostic_at) {
-            diagnostic_pending = false;
-            if (lte == LTE_HOME || lte == LTE_ROAMING) {
-                ESP_LOGI(TAG, "LTE registration confirmed: %s", lte_label(lte));
-                bool uart_reopened;
-                modem = lte_diagnostic_run(modem, &config, &uart_reopened);
-                if (!modem) {
-                    modem_disconnected(&lifecycle, &modem, &sms);
-                } else if (uart_reopened) {
-                    sms_control_resume(&sms, modem);
-                }
-                continue;
-            }
-            ESP_LOGW(TAG, "LTE diagnostic skipped at deadline: %s", lte_label(lte));
-        }
-#endif
-#if defined(ROADHOG_SMS_OTA_DESCRIPTOR) || defined(CONFIG_ROADHOG_OTA_SMS_BENCH)
-        if (lifecycle.health_finished && gps != GPS_UNAVAILABLE &&
-            (lte == LTE_HOME || lte == LTE_ROAMING)) {
-            ota_sms_report_boot(&sms, modem);
-            if (!modem_maintenance_ready(modem)) {
-                modem_disconnected(&lifecycle, &modem, &sms);
-                continue;
-            }
-        }
-#endif
-#ifdef CONFIG_ROADHOG_OTA_UPDATE_BENCH
-        if (lifecycle.health_finished && network_error == ESP_OK) {
-            modem = ota_update_poll(modem, &config, &sms);
-            if (!modem) {
-                modem_disconnected(&lifecycle, &modem, &sms);
-                continue;
-            }
-        }
-#endif
-        if (modem_poll(modem, 5000) != ESP_OK) {
+        if (!service_online_modem(&modem, &sms, &online_service)) {
             modem_disconnected(&lifecycle, &modem, &sms);
         }
     }

@@ -39,6 +39,7 @@ static bool bootloader_write_fails;
 static bool metadata_erase_fails, metadata_write_fails;
 static unsigned restarts, image_verifications;
 static bool fallback_image_bad, metadata_read_fails;
+static unsigned verified_image_slot = slot_a;
 
 #include "ota_boot_health.h"
 ota_health_result_t selector_finish(ota_health_state_t *health, bool healthy, bool expired);
@@ -101,11 +102,12 @@ static const esp_partition_t *read_otadata(esp_ota_select_entry_t entries[2])
 }
 
 static bool peer_read_fails;
+static size_t peer_read_offset;
 
 esp_err_t esp_partition_read(const esp_partition_t *partition, size_t offset, void *data, size_t size)
 {
     assert(partition == &metadata && offset + size <= sizeof(sectors));
-    if (peer_read_fails && offset == 0) {
+    if (peer_read_fails && offset == peer_read_offset) {
         return ESP_FAIL;
     }
     memcpy(data, sectors + offset, size);
@@ -169,7 +171,8 @@ esp_err_t esp_image_verify(int mode, const esp_partition_pos_t *position,
                            esp_image_metadata_t *image)
 {
     assert(mode == ESP_IMAGE_VERIFY_SILENT && image);
-    assert(position->offset == apps[slot_a].address && position->size == apps[slot_a].size);
+    assert(position->offset == apps[verified_image_slot].address &&
+           position->size == apps[verified_image_slot].size);
     ++image_verifications;
     return fallback_image_bad ? ESP_FAIL : ESP_OK;
 }
@@ -236,50 +239,52 @@ static void test_torn_candidate_write(bool accept)
     memcpy(sectors, before, sizeof(before));
 }
 
-static void expect_fresh_rejection_blocked(void)
+static void expect_fresh_rejection_blocked(unsigned candidate)
 {
     ota_health_state_t fresh = {0};
     uint8_t before[sizeof(sectors)];
     memcpy(before, sectors, sizeof(before));
     unsigned previous_restarts = restarts;
-    expect_state(slot_b, ESP_OTA_IMG_PENDING_VERIFY);
-    assert(esp_ota_get_boot_partition() == &apps[slot_b]);
+    expect_state(candidate, ESP_OTA_IMG_PENDING_VERIFY);
+    assert(esp_ota_get_boot_partition() == &apps[candidate]);
     assert(selector_finish(&fresh, false, true) == OTA_HEALTH_RETRY);
     assert(!fresh.candidate_write_attempted && restarts == previous_restarts);
     assert(!memcmp(before, sectors, sizeof(before)));
-    expect_state(slot_b, ESP_OTA_IMG_PENDING_VERIFY);
-    assert(esp_ota_get_boot_partition() == &apps[slot_b]);
+    expect_state(candidate, ESP_OTA_IMG_PENDING_VERIFY);
+    assert(esp_ota_get_boot_partition() == &apps[candidate]);
 }
 
-static void test_prevalidation_blocks_unsafe_peer(void)
+static void test_prevalidation_blocks_unsafe_peer(unsigned candidate, size_t peer_offset)
 {
     esp_ota_select_entry_t valid_record, changed;
-    memcpy(&valid_record, sectors, sizeof(valid_record));
+    uint8_t *peer = sectors + peer_offset;
+    memcpy(&valid_record, peer, sizeof(valid_record));
     changed = valid_record;
     changed.ota_state = ESP_OTA_IMG_NEW;
-    memcpy(sectors, &changed, sizeof(changed));
+    memcpy(peer, &changed, sizeof(changed));
     assert(esp_ota_check_rollback_is_possible()); // SDK eligibility is weaker.
-    expect_fresh_rejection_blocked();
+    expect_fresh_rejection_blocked(candidate);
 
     changed.ota_state = ESP_OTA_IMG_INVALID;
-    memcpy(sectors, &changed, sizeof(changed));
-    expect_fresh_rejection_blocked();
+    memcpy(peer, &changed, sizeof(changed));
+    expect_fresh_rejection_blocked(candidate);
 
-    memset(sectors, 0xff, sizeof(changed));
-    expect_fresh_rejection_blocked();
+    memset(peer, 0xff, sizeof(changed));
+    expect_fresh_rejection_blocked(candidate);
 
     changed = valid_record;
     changed.crc ^= 1;
-    memcpy(sectors, &changed, sizeof(changed));
-    expect_fresh_rejection_blocked();
+    memcpy(peer, &changed, sizeof(changed));
+    expect_fresh_rejection_blocked(candidate);
 
-    memcpy(sectors, &valid_record, sizeof(valid_record));
+    memcpy(peer, &valid_record, sizeof(valid_record));
+    peer_read_offset = peer_offset;
     peer_read_fails = true;
-    expect_fresh_rejection_blocked();
+    expect_fresh_rejection_blocked(candidate);
     peer_read_fails = false;
 
     fallback_image_bad = true;
-    expect_fresh_rejection_blocked();
+    expect_fresh_rejection_blocked(candidate);
     fallback_image_bad = false;
 }
 
@@ -315,6 +320,43 @@ static void test_invalid_candidate_fallback(void)
     assert(restarts == previous_restarts + 1 && image_verifications == previous_verifications + 2);
     assert(!fresh.candidate_write_attempted);
     expect_state(slot_b, ESP_OTA_IMG_INVALID);
+}
+
+static void write_fixture_record(size_t offset, uint32_t sequence, esp_ota_img_states_t state)
+{
+    esp_ota_select_entry_t record = {.ota_seq = sequence, .ota_state = state};
+    record.crc = bootloader_common_ota_select_crc(&record);
+    memcpy(sectors + offset, &record, sizeof(record));
+}
+
+static void test_both_directions_and_duplicate_records(void)
+{
+    for (unsigned candidate = slot_a; candidate <= slot_b; ++candidate) {
+        unsigned peer = candidate ^ 1;
+        uint32_t candidate_sequence = 3 + candidate;
+        running = &apps[candidate];
+        verified_image_slot = peer;
+        write_fixture_record(0, candidate_sequence, ESP_OTA_IMG_PENDING_VERIFY);
+        write_fixture_record(FLASH_SECTOR_SIZE, candidate_sequence - 2, ESP_OTA_IMG_VALID);
+
+        // Both records are CRC-valid, but a second record for the running app
+        // is not the distinct fallback required to make invalidation safe.
+        esp_ota_select_entry_t records[2];
+        assert(read_otadata(records) && bootloader_common_ota_select_valid(&records[0]) &&
+               bootloader_common_ota_select_valid(&records[1]));
+        assert(esp_ota_check_rollback_is_possible());
+        expect_fresh_rejection_blocked(candidate);
+
+        write_fixture_record(FLASH_SECTOR_SIZE, candidate_sequence - 1, ESP_OTA_IMG_VALID);
+        test_prevalidation_blocks_unsafe_peer(candidate, FLASH_SECTOR_SIZE);
+        unsigned previous_restarts = restarts;
+        ota_health_state_t fresh = {0};
+        assert(selector_finish(&fresh, false, true) == OTA_HEALTH_ROLLBACK);
+        expect_state(candidate, ESP_OTA_IMG_INVALID);
+        expect_state(peer, ESP_OTA_IMG_VALID);
+        assert(restarts == previous_restarts + 1 && esp_ota_get_boot_partition() == &apps[peer]);
+        assert(bootloader_utility_get_selected_boot_partition(&layout) == (int)peer);
+    }
 }
 
 int main(void)
@@ -364,7 +406,7 @@ int main(void)
     boot_slot(slot_b);
     expect_state(slot_b, ESP_OTA_IMG_PENDING_VERIFY);
     assert(esp_ota_check_rollback_is_possible());
-    test_prevalidation_blocks_unsafe_peer();
+    test_prevalidation_blocks_unsafe_peer(slot_b, 0);
     assert(image_verifications == 1);
     test_torn_candidate_write(true);
     test_torn_candidate_write(false);
@@ -382,5 +424,6 @@ int main(void)
     expect_state(slot_a, ESP_OTA_IMG_VALID);
     selector_finish(&health, true, false);
     assert(restarts == 5);
-    puts("ESP-IDF 6.1.1 host lifecycle: pre-write rollback gate, peer and active metadata faults, VALID A, rejected B, return to A");
+    test_both_directions_and_duplicate_records();
+    puts("ESP-IDF 6.1.1 host lifecycle: both rollback directions, duplicate slot records, and peer/current record faults");
 }

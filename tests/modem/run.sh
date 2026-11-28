@@ -10,7 +10,7 @@ sed -n '/^static SemaphoreHandle_t worker_done;/,/^modem_t \*lte_session_run/{ /
 sed '/^#include "/d' "$root/main/connection_status.h" > "$tmp/connection_status_header.inc"
 sed '/^#include "/d' "$root/main/connection_status.c" > "$tmp/connection_status_source.inc"
 sed -n '/^static modem_final_t probe(/,/^static void cache_sim_number(/{ /^static void cache_sim_number(/!p; }
-        /^static bool wait_for_at_boundary(/,/^void app_main(/{ /^void app_main(/!p; }' \
+        /^static bool wait_for_at_boundary(/,/^typedef struct {/{ /^typedef struct {/!p; }' \
     "$root/main/main.c" > "$tmp/online_status.inc"
 sed -n '/^static bool initialize_modem(/,/^static void modem_disconnected(/{ /^static void modem_disconnected(/!p; }' \
     "$root/main/main.c" > "$tmp/modem_init.inc"
