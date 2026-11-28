@@ -164,6 +164,11 @@ typedef struct {
     bool network_ready;
     bool diagnostic_pending;
     int64_t diagnostic_at;
+    bool lte_seen;
+    lte_status_t previous_lte;
+    int64_t lte_transition_ms;
+    bool radio_diagnostics_pending;
+    unsigned radio_diagnostics_step;
 } online_service_t;
 
 static bool poll_maintenance(modem_t **modem)
@@ -203,6 +208,22 @@ static bool service_online_modem(modem_t **modem, sms_control_t *sms, online_ser
     bool registered = lte == LTE_HOME || lte == LTE_ROAMING;
     portal_set_status(lte, data, gps);
     ESP_LOGI(TAG, "LTE: %s, data context: %s, GPS: %s", lte_label(lte), data, gps_label(gps));
+    int64_t transition_now = now_ms();
+    if (!service->lte_seen) {
+        ESP_LOGI(TAG, "LTE initial state: %s", lte_label(lte));
+        service->lte_seen = true;
+        service->previous_lte = lte;
+        service->lte_transition_ms = transition_now;
+    } else if (lte != service->previous_lte) {
+        ESP_LOGW(TAG, "LTE transition: %s -> %s; previous state lasted %lld ms",
+                 lte_label(service->previous_lte), lte_label(lte),
+                 (long long)(transition_now - service->lte_transition_ms));
+        service->previous_lte = lte;
+        service->lte_transition_ms = transition_now;
+        // Restart a diagnostic snapshot on the newest transition.
+        service->radio_diagnostics_pending = true;
+        service->radio_diagnostics_step = 0;
+    }
     status_led_set_connections(true, registered, gps == GPS_FIX);
 
     sms_control_service(sms, *modem);
@@ -214,6 +235,30 @@ static bool service_online_modem(modem_t **modem, sms_control_t *sms, online_ser
     }
     if (!wait_for_at_boundary(*modem) || !sms_ready(sms)) {
         return false;
+    }
+    // One read-only AT query per service turn. SMS servicing and pending
+    // acknowledgements take precedence; never seize the PPP-owned UART.
+    if (service->radio_diagnostics_pending && sms_work_ready(sms) &&
+        modem_maintenance_ready(*modem)) {
+        static const struct {
+            const char *command;
+            const char *prefix;
+        } commands[] = {
+            {"AT+CEREG?", "+CEREG:"},
+            {"AT+CPSI?", "+CPSI:"},
+            {"AT+CGATT?", "+CGATT:"},
+            {"AT+COPS?", "+COPS:"},
+        };
+        unsigned step = service->radio_diagnostics_step;
+        if (step < sizeof(commands) / sizeof(commands[0])) {
+            ESP_LOGI(TAG, "LTE transition diagnostic %u/%u",
+                     step + 1, (unsigned)(sizeof(commands) / sizeof(commands[0])));
+            probe(*modem, commands[step].command, commands[step].prefix);
+            service->radio_diagnostics_step++;
+        }
+        if (service->radio_diagnostics_step == sizeof(commands) / sizeof(commands[0])) {
+            service->radio_diagnostics_pending = false;
+        }
     }
     bool routing_ready = !sms->routing_recovery && !sms->storage_pending;
     check_boot_health(service->lifecycle, now_ms(), gps_running && routing_ready && service->portal_ready);
