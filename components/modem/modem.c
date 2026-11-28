@@ -11,6 +11,17 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 
+typedef enum {
+    BOUNDARY_CLEAR,
+    BOUNDARY_FINAL,
+    BOUNDARY_PROMPT,
+    BOUNDARY_EDITOR,
+} boundary_t;
+
+// The application serializes access to each UART through its sole owner.
+static boundary_t reconnect_boundary[UART_NUM_MAX];
+static bool session_seen[UART_NUM_MAX];
+
 struct modem {
     modem_config_t config;
     QueueHandle_t events;
@@ -20,7 +31,12 @@ struct modem {
     size_t line_length;
     bool discard_line;
     bool waiting_for_final;
+    bool awaiting_sms_prompt;
+    bool ready_session;
+    bool reconnecting;
+    boundary_t boundary;
     bool uart_fault;
+    bool watch_restart;
 };
 
 typedef struct {
@@ -49,8 +65,31 @@ static modem_final_t final_code(const char *line)
 static void handle_line(modem_t *modem, transaction_t *transaction)
 {
     const char *line = modem->line + strspn(modem->line, " \t");
+    bool rebooted = !strcmp(line, "RDY");
     modem_final_t final = final_code(line);
+    if (modem->boundary != BOUNDARY_CLEAR) {
+        // During quarantine no new command is outstanding. A final closes the
+        // previous operation, or RDY proves the modem discarded it on reboot.
+        if (rebooted || (modem->boundary == BOUNDARY_FINAL && final != MODEM_FINAL_NONE) ||
+            ((modem->boundary == BOUNDARY_PROMPT || modem->boundary == BOUNDARY_EDITOR) &&
+             final == MODEM_FINAL_ERROR)) {
+            modem->boundary = BOUNDARY_CLEAR;
+        }
+        return;
+    }
+    if ((modem->watch_restart || (modem->ready_session && modem->waiting_for_final)) &&
+        (rebooted || !strcmp(line, "NORMAL POWER DOWN") || !strcmp(line, "POWER DOWN"))) {
+        ESP_LOGW("modem", "SIM7600 reboot or shutdown detected");
+        if (rebooted) {
+            modem->waiting_for_final = false;
+        }
+        modem->uart_fault = true;
+        return;
+    }
     if (final != MODEM_FINAL_NONE) {
+        if (modem->waiting_for_final && modem->awaiting_sms_prompt && final == MODEM_FINAL_OK) {
+            return;
+        }
         if (transaction && transaction->ignore_final_before_payload && !transaction->used) {
             return;
         }
@@ -59,6 +98,7 @@ static void handle_line(modem_t *modem, transaction_t *transaction)
             strcpy(transaction->result->final_line, line);
         }
         modem->waiting_for_final = false;
+        modem->awaiting_sms_prompt = false;
         return;
     }
 
@@ -86,18 +126,30 @@ static void handle_line(modem_t *modem, transaction_t *transaction)
         }
     }
 
-    if (modem->config.on_notification) {
+    if (!modem->reconnecting && modem->config.on_notification) {
         modem->config.on_notification(line, modem->config.context);
     }
 }
 
 static void consume_byte(modem_t *modem, uint8_t byte, transaction_t *transaction)
 {
-    if (transaction && transaction->waiting_for_prompt && !modem->discard_line &&
-        modem->line_length == 1 && modem->line[0] == '>' && byte == ' ') {
-        modem->line_length = 0;
-        transaction->prompt_seen = true;
-        return;
+    if (!modem->discard_line && modem->line_length == 1 && modem->line[0] == '>' && byte == ' ') {
+        if (modem->boundary == BOUNDARY_PROMPT) {
+            modem->line_length = 0;
+            modem->boundary = BOUNDARY_EDITOR;
+            return;
+        }
+        if (modem->awaiting_sms_prompt && modem->waiting_for_final) {
+            modem->line_length = 0;
+            modem->awaiting_sms_prompt = false;
+            if (transaction && transaction->waiting_for_prompt) {
+                transaction->prompt_seen = true;
+            } else {
+                modem->boundary = BOUNDARY_EDITOR;
+                modem->waiting_for_final = false;
+            }
+            return;
+        }
     }
     if (byte == '\r' || byte == '\n') {
         if (!modem->discard_line && modem->line_length > 0) {
@@ -163,6 +215,9 @@ static esp_err_t receive(modem_t *modem, transaction_t *transaction, uint32_t du
                 return ESP_ERR_TIMEOUT;
             }
             consume_byte(modem, byte, transaction);
+            if (modem->uart_fault) {
+                return ESP_FAIL;
+            }
             if (transaction && transaction->prompt_seen) {
                 return ESP_OK;
             }
@@ -217,6 +272,9 @@ esp_err_t modem_open(const modem_config_t *config, modem_t **out)
         free(modem);
         return error;
     }
+    modem->boundary = reconnect_boundary[config->port];
+    modem->ready_session = session_seen[config->port];
+    modem->reconnecting = modem->boundary != BOUNDARY_CLEAR;
     *out = modem;
     return ESP_OK;
 }
@@ -224,9 +282,21 @@ esp_err_t modem_open(const modem_config_t *config, modem_t **out)
 void modem_close(modem_t *modem)
 {
     if (modem) {
+        boundary_t boundary = modem->boundary;
+        if (boundary == BOUNDARY_CLEAR && modem->waiting_for_final && modem->ready_session) {
+            boundary = modem->awaiting_sms_prompt ? BOUNDARY_PROMPT : BOUNDARY_FINAL;
+        }
+        reconnect_boundary[modem->config.port] = boundary;
+        session_seen[modem->config.port] = modem->ready_session;
         uart_driver_delete(modem->config.port);
         free(modem);
     }
+}
+
+void modem_watch_restart(modem_t *modem)
+{
+    modem->ready_session = true;
+    modem->watch_restart = true;
 }
 
 esp_err_t modem_poll(modem_t *modem, uint32_t duration_ms)
@@ -237,15 +307,21 @@ esp_err_t modem_poll(modem_t *modem, uint32_t duration_ms)
     return receive(modem, NULL, duration_ms);
 }
 
+bool modem_reconnect_pending(const modem_t *modem)
+{
+    return modem && !modem->uart_fault && modem->boundary != BOUNDARY_CLEAR;
+}
+
 bool modem_maintenance_ready(modem_t *modem)
 {
     return modem && receive(modem, NULL, 20) == ESP_OK &&
-           !modem->waiting_for_final && !modem->line_length && !modem->discard_line;
+           modem->boundary == BOUNDARY_CLEAR && !modem->waiting_for_final && !modem->line_length && !modem->discard_line;
 }
 
 static esp_err_t run_command(modem_t *modem, const char *command, const char *response_prefix,
                              uint32_t timeout_ms, char *response, size_t response_size,
-                             modem_result_t *result, const char *pdu, bool ignore_final_before_payload)
+                             modem_result_t *result, const char *pdu, bool ignore_final_before_payload,
+                             modem_sms_claim_fn claim, void *claim_context)
 {
     if (!modem || !command || !result || timeout_ms == 0 ||
         (response_prefix && (!*response_prefix ||
@@ -269,7 +345,7 @@ static esp_err_t run_command(modem_t *modem, const char *command, const char *re
     if (error != ESP_OK) {
         return error;
     }
-    if (modem->waiting_for_final || modem->line_length || modem->discard_line) {
+    if (modem->boundary != BOUNDARY_CLEAR || modem->waiting_for_final || modem->line_length || modem->discard_line) {
         return ESP_ERR_INVALID_STATE;
     }
 
@@ -285,6 +361,7 @@ static esp_err_t run_command(modem_t *modem, const char *command, const char *re
     memcpy(wire, command, length);
     wire[length] = '\r';
     modem->waiting_for_final = true;
+    modem->awaiting_sms_prompt = pdu != NULL;
     if (uart_write_bytes(modem->config.port, wire, length + 1) != (int)(length + 1)) {
         modem->uart_fault = true;
         return ESP_FAIL;
@@ -300,6 +377,20 @@ static esp_err_t run_command(modem_t *modem, const char *command, const char *re
             modem->uart_fault = true;
         }
         return error == ESP_OK ? ESP_ERR_INVALID_RESPONSE : error;
+    }
+
+    if (claim) {
+        esp_err_t claimed = claim(claim_context);
+        if (claimed != ESP_OK) {
+            const char escape = 0x1b;
+            transaction.waiting_for_prompt = false;
+            transaction.prompt_seen = false;
+            if (uart_write_bytes(modem->config.port, &escape, 1) != 1 ||
+                receive(modem, &transaction, 5000) != ESP_OK) {
+                modem->uart_fault = true;
+            }
+            return claimed;
+        }
     }
 
     char payload[MODEM_LINE_CAPACITY];
@@ -326,7 +417,7 @@ esp_err_t modem_command(modem_t *modem, const char *command, const char *respons
                         modem_result_t *result)
 {
     return run_command(modem, command, response_prefix, timeout_ms, response,
-                       response_size, result, NULL, false);
+                       response_size, result, NULL, false, NULL, NULL);
 }
 
 // Only startup may abandon a read-only probe. Normal AT commands keep the
@@ -346,7 +437,7 @@ static bool startup_probe(modem_t *modem, const char *command, const char *prefi
     char response[24];
     modem_result_t result;
     if (run_command(modem, command, prefix, 2000, response, sizeof(response),
-                    &result, NULL, retry) != ESP_OK || result.final != MODEM_FINAL_OK ||
+                    &result, NULL, retry, NULL, NULL) != ESP_OK || result.final != MODEM_FINAL_OK ||
         !response[0]) {
         return false;
     }
@@ -364,6 +455,12 @@ static bool command_mode_confirmed(modem_t *modem, bool *ambiguous)
         return false;
     }
     bool retired = modem->waiting_for_final;
+    if (retired && modem->ready_session) {
+        // Recovery cannot retire a probe: its final would be indistinguishable
+        // from a response to the next command on this known AT stream.
+        *ambiguous = true;
+        return false;
+    }
     retire_startup_probe(modem);
 
     if (startup_probe(modem, "AT+CMEE?", "+CMEE:", '2', retired)) {
@@ -416,6 +513,8 @@ static esp_err_t sync_startup(modem_t *modem)
     if (receive(modem, NULL, 20) != ESP_OK || modem->line_length || modem->discard_line) {
         return ESP_ERR_INVALID_STATE;
     }
+    modem->ready_session = true;
+    modem->waiting_for_final = true;
     if (uart_write_bytes(port, "+++", 3) != 3 ||
         uart_wait_tx_done(port, pdMS_TO_TICKS(200)) != ESP_OK) {
         modem->uart_fault = true;
@@ -425,7 +524,6 @@ static esp_err_t sync_startup(modem_t *modem)
 
     modem_result_t result = {0};
     transaction_t escape = {.result = &result};
-    modem->waiting_for_final = true;
     if (receive(modem, &escape, 2000) != ESP_OK || result.final != MODEM_FINAL_OK ||
         !command_mode_confirmed(modem, &ambiguous) || ambiguous) {
         return ESP_ERR_INVALID_STATE;
@@ -441,6 +539,26 @@ static esp_err_t sync_startup(modem_t *modem)
     return ESP_OK;
 }
 
+static esp_err_t finish_boundary(modem_t *modem)
+{
+    esp_err_t error = receive(modem, NULL, 1000);
+    if (error != ESP_OK) {
+        return error;
+    }
+    if (modem->boundary == BOUNDARY_EDITOR) {
+        // A late prompt opens the old editor. Abort it without sending a TPDU.
+        const char escape = 0x1b;
+        modem->boundary = BOUNDARY_FINAL;
+        if (uart_write_bytes(modem->config.port, &escape, 1) != 1) {
+            modem->uart_fault = true;
+            return ESP_FAIL;
+        }
+        error = receive(modem, NULL, 1000);
+    }
+    return error != ESP_OK ? error :
+           modem->boundary == BOUNDARY_CLEAR ? ESP_OK : ESP_ERR_TIMEOUT;
+}
+
 esp_err_t modem_sync_startup(modem_t *modem)
 {
     if (!modem) {
@@ -452,13 +570,27 @@ esp_err_t modem_sync_startup(modem_t *modem)
     // Do not deliver PPP fragments or stale notifications during recovery.
     modem_notification_fn notify = modem->config.on_notification;
     modem->config.on_notification = NULL;
-    esp_err_t error = sync_startup(modem);
+    esp_err_t error = ESP_OK;
+    if (modem->boundary != BOUNDARY_CLEAR) {
+        error = finish_boundary(modem);
+    }
+    if (error == ESP_OK) {
+        error = sync_startup(modem);
+    }
     modem->config.on_notification = notify;
+    if (error == ESP_OK) {
+        modem->reconnecting = false;
+    } else if (modem->ready_session && modem->waiting_for_final) {
+        // Keep the same quarantine on this handle and on any later reopen.
+        modem->boundary = BOUNDARY_FINAL;
+        modem->waiting_for_final = false;
+        modem->reconnecting = true;
+    }
     return error;
 }
 
-esp_err_t modem_submit_sms(modem_t *modem, unsigned tpdu_length, const char *pdu,
-                           modem_result_t *result)
+esp_err_t modem_submit_sms_claimed(modem_t *modem, unsigned tpdu_length, const char *pdu,
+                                  modem_result_t *result, modem_sms_claim_fn claim, void *context)
 {
     if (!pdu || !tpdu_length || tpdu_length > 176) {
         return ESP_ERR_INVALID_ARG;
@@ -472,5 +604,12 @@ esp_err_t modem_submit_sms(modem_t *modem, unsigned tpdu_length, const char *pdu
     char command[24];
     char response[MODEM_LINE_CAPACITY];
     snprintf(command, sizeof(command), "AT+CMGS=%u", tpdu_length);
-    return run_command(modem, command, "+CMGS:", 60000, response, sizeof(response), result, pdu, false);
+    return run_command(modem, command, "+CMGS:", 60000, response, sizeof(response), result, pdu, false, claim, context);
+}
+
+
+esp_err_t modem_submit_sms(modem_t *modem, unsigned tpdu_length, const char *pdu,
+                           modem_result_t *result)
+{
+    return modem_submit_sms_claimed(modem, tpdu_length, pdu, result, NULL, NULL);
 }
