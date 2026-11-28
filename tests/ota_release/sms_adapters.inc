@@ -189,7 +189,8 @@ enum { MAX_PDU_BYTES = 190 };
 static const char hex[] = "0123456789ABCDEF";
 static const char *SMS_TAG = "sms";
 static bool fail_ack, fail_nack;
-static unsigned nacks, forbidden_cnmi;
+static unsigned nacks, forbidden_cnmi, generic_status_replies;
+static unsigned acks_at_direct_restore, nacks_at_direct_restore;
 
 static bool command_ok(modem_t *modem, const char *command)
 {
@@ -203,6 +204,9 @@ static bool command_ok(modem_t *modem, const char *command)
     if (!strcmp(command, "AT+CNMI=2,2,0,0,0")) {
         assert(at_ready);
         storage_mode = false;
+        storage_verified = false;
+        acks_at_direct_restore = acks;
+        nacks_at_direct_restore = nacks;
         routing_reset = false;
         sms_ready = !is_case("sms-failure") && !(is_case("sms-resume-failed") && touched_sectors);
         if (resume_delivery && touched_sectors) {
@@ -254,7 +258,8 @@ static bool command_ok(modem_t *modem, const char *command)
     }
     assert(!strcmp(command, "AT+CNMA"));
     ++acks;
-    if (fail_ack && (is_case("sms-cnma-ack-recovery") || is_case("sms-integration-routing"))) {
+    if (fail_ack && (is_case("sms-cnma-ack-recovery") || is_case("sms-integration-routing") ||
+                     is_case("sms-integration-cnma-complete") || is_case("sms-integration-cnma-truncated"))) {
         routing_reset = modem_busy = true;
     }
     return !fail_ack;
@@ -269,9 +274,8 @@ static bool sms_sender_allowed(const sms_control_t *sms, const char *sender)
 static void sms_command_reply(sms_control_t *sms, modem_t *modem, const sms_request_t *request,
                               char reply[SMS_TEXT_CAPACITY])
 {
-    (void)sms;
-    (void)modem;
-    (void)request;
-    (void)reply;
-    assert(!"Unexpected generic command");
+    assert(sms_sender_allowed(sms, request->sender) && modem == &fixture_modem);
+    assert(!strncmp(scenario, "sms-diagnostic-", 15) && !strcmp(request->text, "STATUS"));
+    ++generic_status_replies;
+    strcpy(reply, "ONLINE");
 }

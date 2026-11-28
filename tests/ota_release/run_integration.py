@@ -38,9 +38,12 @@ CASES = (
     "sms-wrong-target", "sms-legacy", "sms-incompatible",
     "sms-supported-cnmi", "sms-cnmi-readback", "sms-me-full", "sms-stored-cancel", "sms-stored-fifo", "sms-late-cancel",
     "sms-incomplete-staged", "sms-overflow", "sms-confirm-overflow", "sms-pre-prompt-retry", "sms-no-final",
+    "sms-integration-cnma-complete", "sms-integration-cnma-truncated",
     "sms-integration-routing", "sms-integration-boot-report", "sms-integration-rollback-report",
     "sms-cancel-delete-late", "sms-status-delete-failed", "sms-cnma-nack-recovery", "sms-cnma-ack-recovery", "sms-truncated-header",
 )
+
+DIAGNOSTIC_CASES = ("sms-diagnostic-storage", "sms-diagnostic-unsettled", "sms-diagnostic-cnmi-failure")
 
 
 def run(*args, **kwargs):
@@ -106,11 +109,15 @@ def compile_fixture(tmp, sdk):
     flags = shlex.split(subprocess.check_output(
         ["pkg-config", "--cflags", "--libs", "libcurl", "openssl"], text=True
     ))
-    binary = tmp / "test_install"
-    run(*shlex.split(os.environ.get("CC", "cc")), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
-        "-I", str(tmp), "-I", str(ROOT / "main"), ROOT / "main/ota_manifest.c", ROOT / "main/ota_sms.c",
-        TESTS / "test_install.c", "key.S", *flags, "-o", binary, cwd=tmp)
-    return binary
+    runners = []
+    for diagnostic in (False, True):
+        binary = tmp / ("test_diagnostic" if diagnostic else "test_install")
+        defines = ["-DFIXTURE_LTE_DIAGNOSTIC_ONLY"] if diagnostic else []
+        run(*shlex.split(os.environ.get("CC", "cc")), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+            *defines, "-I", str(tmp), "-I", str(ROOT / "main"), ROOT / "main/ota_manifest.c",
+            ROOT / "main/ota_sms.c", TESTS / "test_install.c", "key.S", *flags, "-o", binary, cwd=tmp)
+        runners.append(binary)
+    return runners
 
 
 def make_assets(tmp):
@@ -276,7 +283,7 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         image, assets = make_assets(tmp)
-        runner = compile_fixture(tmp, sdk)
+        ota_runner, diagnostic_runner = compile_fixture(tmp, sdk)
         ca, key = make_certificate(tmp, "loopback")
         unrelated_ca, _ = make_certificate(tmp, "unrelated")
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -292,7 +299,8 @@ def main():
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                for case in CASES:
+                for case in (*CASES, *DIAGNOSTIC_CASES):
+                    runner = diagnostic_runner if case in DIAGNOSTIC_CASES else ota_runner
                     server.scenario = case
                     run(runner, case, image, env={
                         **os.environ, "OTA_TEST_PORT": str(server.server_port),

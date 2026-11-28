@@ -155,8 +155,12 @@ record. A reset in either case is outside the application's restart gate.
 ### SMS routing recovery and OTA
 
 After a direct SMS acknowledgement fails, the application keeps the same UART
-and allows a late final to drain through the scheduled routing retry. The
-retry verifies direct CNMI routing before draining the ME inbox. A UART fault
+and allows a late final to drain through the scheduled routing retry. Direct
+deliveries that arrive during the hold still count toward acknowledgement.
+Complete authorized commands wait for a successful acknowledgement and
+verified direct CNMI routing before dispatch. Truncated deliveries are
+negatively acknowledged before restoring routing. The retry then drains
+the ME inbox. A UART fault
 or a final that still has not arrived at the bounded retry moves the session
 into modem reconnect. A real reconnect clears transient delivery state and
 cancels in-memory OTA work. It retains the SMS authorization store and the
@@ -169,11 +173,17 @@ maintenance console can resume when the AT transaction boundary is clean.
 After PPP, the next service iteration samples the returned UART and checks
 registration, GNSS, routing and boot health before submitting a report.
 A report can be consumed once, at the existing SMS submission boundary.
+When SMS is configured, the standalone LTE diagnostic also requires verified
+ME storage with capacity and a drained direct-delivery boundary before
+releasing UART. A failed check skips the diagnostic. After handback,
+direct routing is restored and the ME inbox is reconciled.
 
 The localhost integration suite drives the production service iteration
-through a late CNMA final, deadline expiry while routing recovery is armed,
-a stored owner cancellation after a modem reconnect, and success and rollback
-reports after a fresh post-PPP sample. The SDK lifecycle suite exercises both
+through a late CNMA final, complete and truncated direct delivery during the
+routing hold, a stored owner cancellation after reconnect, and success and
+rollback reports after a fresh post-PPP sample. The diagnostic fixture
+injects a message at UART closure and rejects handoff if storage readback
+fails or a direct delivery remains pending. The SDK lifecycle suite exercises both
 rollback directions and refuses two valid-CRC records that map to the same
 slot. The fixtures model modem, flash and power events. The physical timing
 and rollback behavior require attended testing.

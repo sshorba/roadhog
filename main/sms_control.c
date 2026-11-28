@@ -267,6 +267,12 @@ void sms_control_resume(sms_control_t *sms, modem_t *modem)
 #endif
 }
 
+static bool track_direct_delivery(const sms_control_t *sms)
+{
+    // A pending routing retry does not prove the modem stopped sending +CMT.
+    return sms->configured || sms->resume_at != 0;
+}
+
 static void sms_control_delivery_fault(sms_control_t *sms)
 {
     sms->delivery_fault = true;
@@ -279,7 +285,7 @@ void sms_control_expire_pdu(sms_control_t *sms)
 {
     if (sms->expected_tpdu && esp_timer_get_time() >= sms->tpdu_deadline) {
         sms->expected_tpdu = 0;
-        if (sms->configured) {
+        if (track_direct_delivery(sms)) {
             sms_control_delivery_fault(sms);
         }
     }
@@ -413,7 +419,7 @@ static void service_inbox(sms_control_t *sms, modem_t *modem)
 }
 #endif
 
-#if defined(CONFIG_ROADHOG_OTA_SMS_BENCH)
+#ifdef CONFIG_ROADHOG_SMS_CONTROL
 bool sms_control_quiesce(sms_control_t *sms, modem_t *modem)
 {
     // SIM7600 mode 0 is compatible with stored delivery (mt=1). The inbox
@@ -448,7 +454,7 @@ bool sms_control_notification(sms_control_t *sms, const char *line)
 #endif
     // Suppress headers and their payload even when SMS control is disabled.
     if (strncmp(line, "+CMT:", 5) == 0) {
-        if (sms->expected_tpdu && sms->configured) {
+        if (sms->expected_tpdu && track_direct_delivery(sms)) {
             sms_control_delivery_fault(sms);
         }
         sms->expected_tpdu = 0;
@@ -461,7 +467,7 @@ bool sms_control_notification(sms_control_t *sms, const char *line)
                 sms->tpdu_deadline = esp_timer_get_time() + INT64_C(1000000);
             }
         }
-        if (!sms->expected_tpdu && sms->configured) {
+        if (!sms->expected_tpdu && track_direct_delivery(sms)) {
             sms_control_delivery_fault(sms);
         }
         return true;
@@ -476,7 +482,7 @@ bool sms_control_notification(sms_control_t *sms, const char *line)
     size_t tpdu_length = sms->expected_tpdu;
     sms->expected_tpdu = 0;
 #ifdef CONFIG_ROADHOG_SMS_CONTROL
-    if (sms->configured) {
+    if (track_direct_delivery(sms)) {
         uint8_t pdu[MAX_PDU_BYTES];
         sms_request_t request;
         bool framed = length % 2 == 0 && length / 2 <= sizeof(pdu) &&
@@ -504,11 +510,9 @@ void sms_control_service(sms_control_t *sms, modem_t *modem)
 {
     sms_control_expire_pdu(sms);
 #ifdef CONFIG_ROADHOG_SMS_CONTROL
-    if (sms->resume_at && esp_timer_get_time() >= sms->resume_at &&
-        modem_maintenance_ready(modem)) {
-        sms_control_resume(sms, modem);
-    }
-    if (!sms->configured) {
+    if (!track_direct_delivery(sms) ||
+        (sms->resume_at && (esp_timer_get_time() < sms->resume_at ||
+                            !modem_maintenance_ready(modem)))) {
         return;
     }
     if (sms->delivery_fault) {
@@ -527,12 +531,13 @@ void sms_control_service(sms_control_t *sms, modem_t *modem)
         }
         if (!command_ok(modem, positive ? "AT+CNMA" : "AT+CNMA=2")) {
             ESP_LOGW(TAG, "SMS acknowledgement failed");
-            // The modem may have timed out the delivery and reset CNMI.
-            // Outstanding direct acknowledgements cannot be retried blindly.
+            // Do not retry the ambiguous CNMA. Reject any other complete
+            // deliveries whose commands we discard, including URCs received
+            // during the failed transaction. Keep an unfinished frame tracked.
             sms->request_count = 0;
+            unsigned room = UINT_MAX - sms->pending_nacks;
+            sms->pending_nacks += sms->pending_acks < room ? sms->pending_acks : room;
             sms->pending_acks = 0;
-            sms->pending_nacks = 0;
-            sms->expected_tpdu = 0;
             sms->configured = false;
             sms->routing_recovery = true;
             sms->storage_pending = true;
@@ -543,14 +548,23 @@ void sms_control_service(sms_control_t *sms, modem_t *modem)
             return;
         }
     }
-    if (sms->pending_acks || sms->pending_nacks || sms->delivery_fault) {
+    if (sms->pending_acks || sms->pending_nacks || sms->delivery_fault || sms->expected_tpdu) {
         return;
     }
-    if (sms->storage_pending && !sms->request_count && !sms->expected_tpdu) {
+    // Resolve direct deliveries before changing CNMI. Dispatch remains gated
+    // on successful direct-routing readback.
+    if (sms->resume_at) {
+        sms_control_resume(sms, modem);
+    }
+    if (!sms->configured || sms->pending_acks || sms->pending_nacks ||
+        sms->delivery_fault || sms->expected_tpdu) {
+        return;
+    }
+    if (sms->storage_pending && !sms->request_count) {
         service_inbox(sms, modem);
     }
     if (sms->configured && !sms->pending_acks && !sms->pending_nacks &&
-        !sms->delivery_fault && sms->request_count) {
+        !sms->delivery_fault && !sms->expected_tpdu && sms->request_count) {
         sms_request_t request = sms->requests[sms->request_head];
         sms->request_head = (sms->request_head + 1) % SMS_QUEUE_CAPACITY;
         sms->request_count--;

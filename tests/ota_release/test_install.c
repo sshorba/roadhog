@@ -66,14 +66,21 @@ static const char *esp_err_to_name(esp_err_t error)
 
 typedef int esp_partition_subtype_t;
 typedef unsigned esp_ota_handle_t;
-typedef int esp_ota_img_states_t;
+typedef enum {
+    ESP_OTA_IMG_NEW = 0x0U,
+    ESP_OTA_IMG_PENDING_VERIFY = 0x1U,
+    ESP_OTA_IMG_VALID = 0x2U,
+    ESP_OTA_IMG_INVALID = 0x3U,
+    ESP_OTA_IMG_ABORTED = 0x4U,
+    ESP_OTA_IMG_UNDEFINED = 0xffffffffU,
+} esp_ota_img_states_t;
 
 enum {
     ESP_PARTITION_TYPE_APP, ESP_PARTITION_TYPE_DATA, ESP_PARTITION_TYPE_BOOTLOADER,
     ESP_PARTITION_TYPE_PARTITION_TABLE, ESP_PARTITION_SUBTYPE_APP_OTA_0,
     ESP_PARTITION_SUBTYPE_APP_OTA_1, ESP_PARTITION_SUBTYPE_DATA_NVS,
     ESP_PARTITION_SUBTYPE_DATA_PHY, ESP_PARTITION_SUBTYPE_DATA_OTA,
-    ESP_OTA_IMG_VALID, ESP_OTA_IMG_PENDING_VERIFY, ESP_OTA_IMG_INVALID, ESP_IMAGE_VERIFY_SILENT,
+    ESP_IMAGE_VERIFY_SILENT,
     ESP_IMAGE_APPLICATION, ESP_IMAGE_HEADER_MAGIC = 0xe9, ESP_CHIP_ID_ESP32S3 = 9,
     ESP_IMAGE_FLASH_SIZE_16MB = 4, ESP_APP_DESC_MAGIC_WORD = 0xabcd5432,
     ESP_PARTITION_MAGIC = 0x50aa, SECTOR = 4096, IMAGE_SIZE = 10003,
@@ -116,7 +123,9 @@ static const char *scenario;
 static const char *running_version = "1";
 static esp_ota_img_states_t running_state = ESP_OTA_IMG_VALID;
 static int64_t clock_adjustment;
-static unsigned uart_opens, uart_closes;
+static unsigned uart_opens, uart_closes, diagnostic_sessions;
+static bool storage_mode, storage_verified, stored_status, deliver_at_diagnostic_close;
+static bool reject_storage_readback;
 static bool inject_modem_fault, fixture_registered = true, fixture_gnss = true;
 static unsigned sampled_uart;
 static bool sampled_registered, sampled_gnss;
@@ -468,9 +477,14 @@ static esp_err_t cellular_net_session(const cellular_net_config_t *config, bool 
                                       cellular_operation_t operation, void *context)
 {
     esp_netif_t netif = {0};
-    assert(config && !strcmp(config->apn, FIXTURE_APN) && operation && !uart_open && !ppp_active);
+    assert(config && !strcmp(config->apn, FIXTURE_APN) && !uart_open && !ppp_active);
     ppp_active = true;
-    esp_err_t result = operation(&netif, context);
+    esp_err_t result = ESP_OK;
+    if (operation) {
+        result = operation(&netif, context);
+    } else {
+        ++diagnostic_sessions;
+    }
     ppp_active = false;
     *recovered = !is_case("pdp-cleanup-failure");
     return is_case("pdp-cleanup-deferred") ? ESP_FAIL : result;
@@ -483,6 +497,11 @@ static modem_t fixture_modem;
 static void modem_close(modem_t *modem)
 {
     assert(modem == &fixture_modem && uart_open && !ppp_active);
+    if (deliver_at_diagnostic_close) {
+        assert(storage_mode && storage_verified);
+        stored_status = true;
+        deliver_at_diagnostic_close = false;
+    }
     uart_open = false;
     ++uart_closes;
 }
@@ -511,7 +530,7 @@ static void modem_watch_restart(modem_t *modem)
 static void pdu_command(sms_control_t *sms, const char *sender, const char *text, uint8_t flags);
 static void stored_pdu(sms_control_t *sms, const char *text, unsigned index);
 static sms_control_t *fixture_sms;
-static bool storage_mode, stored_cancel, stored_status, fail_delete;
+static bool stored_cancel, fail_delete;
 static bool routing_reset, wrong_direct_readback;
 static unsigned direct_readbacks, inbox_scans;
 static unsigned storage_modes, stored_deletes;
@@ -535,7 +554,8 @@ static esp_err_t modem_poll(modem_t *modem, unsigned timeout_ms)
         late_final = false;
     }
     if (boundary_delivery) {
-        pdu_command(boundary_delivery, "+15550101001", "OTA CANCEL", 0);
+        pdu_command(boundary_delivery, "+15550101001",
+                    is_case("sms-diagnostic-unsettled") ? "STATUS" : "OTA CANCEL", 0);
         boundary_delivery = NULL;
     }
     return ESP_OK;
@@ -556,7 +576,9 @@ static esp_err_t modem_command(modem_t *modem, const char *command, const char *
         if (!storage_mode) {
             ++direct_readbacks;
         }
-        snprintf(response, size, "+CNMI: %s\n", storage_mode && !is_case("sms-cnmi-readback") ?
+        storage_verified = storage_mode &&
+                           !is_case("sms-cnmi-readback") && !reject_storage_readback;
+        snprintf(response, size, "+CNMI: %s\n", storage_verified ?
                  "0,1,0,0,0" : (routing_reset || wrong_direct_readback) ? "2,0,0,0,0" : "2,2,0,0,0");
         result->final = MODEM_FINAL_OK;
         return ESP_OK;
@@ -572,7 +594,7 @@ static esp_err_t modem_command(modem_t *modem, const char *command, const char *
         assert(!response && !prefix && storage_mode && fixture_sms->scanning_inbox);
         ++inbox_scans;
         if (stored_status) {
-            stored_pdu(fixture_sms, "OTA STATUS", 3);
+            stored_pdu(fixture_sms, is_case("sms-diagnostic-storage") ? "STATUS" : "OTA STATUS", 3);
         }
         if (stored_cancel) {
             stored_pdu(fixture_sms, "OTA CANCEL", 4);
@@ -604,7 +626,7 @@ static SemaphoreHandle_t xSemaphoreCreateBinaryStatic(StaticSemaphore_t *storage
 static void xSemaphoreGive(SemaphoreHandle_t done) { *done = true; }
 static int xSemaphoreTake(SemaphoreHandle_t done, unsigned timeout_ms)
 {
-    assert(timeout_ms == 0 || timeout_ms == 480000);
+    assert(timeout_ms == 0 || timeout_ms == 480000 || timeout_ms == 180000);
     bool completed = *done;
     *done = false;
     return completed ? pdTRUE : 0;
@@ -616,7 +638,8 @@ static void *delayed_worker_context;
 static int xTaskCreate(void (*worker)(void *), const char *name, unsigned stack_size,
                        void *context, unsigned priority, void *handle)
 {
-    assert(strcmp(name, "ota_session") == 0 && stack_size == 24 * 1024);
+    assert((!strcmp(name, "ota_session") && stack_size == 24 * 1024) ||
+           (!strcmp(name, "lte_diagnostic") && stack_size == 8 * 1024));
     assert(priority == 4 && !handle);
     if (is_case("task-allocation-failure")) {
         return 0;
@@ -848,7 +871,7 @@ int main(int argc, char **argv)
     sms_control_t sms = {.configured = !is_case("factory")};
     fixture_sms = &sms;
     if (!strncmp(scenario, "sms-", 4) && !is_case("sms-failure")) {
-        if (!strncmp(scenario, "sms-integration-", 16)) {
+        if (!strncmp(scenario, "sms-integration-", 16) || !strncmp(scenario, "sms-diagnostic-", 15)) {
             test_integrated_service(&config, &sms);
         } else {
             test_sms(&config, &sms);

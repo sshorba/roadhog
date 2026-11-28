@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -681,6 +682,10 @@ static esp_err_t sms_control_send(modem_t *modem, const char *sender, const char
     assert(modem && !strcmp(sender, "+15550101001") && !strcmp(reply, "ONLINE"));
     ++sms_replies;
     return ESP_OK;
+}
+static bool track_direct_delivery(const sms_control_t *sms)
+{
+    return sms->configured || sms->resume_at != 0;
 }
 static void sms_control_expire_pdu(sms_control_t *sms) { assert(!sms->expected_tpdu); }
 static void sms_control_resume(sms_control_t *sms, modem_t *modem) { sms_control_start(sms, modem); }

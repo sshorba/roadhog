@@ -188,6 +188,7 @@ static bool service_online_modem(modem_t **modem, sms_control_t *sms, online_ser
     ota_sms_tick();
 #endif
     // Leave the owner on the same UART while a CNMA final may still arrive.
+    sms_control_expire_pdu(sms);
     if (sms->resume_at && esp_timer_get_time() < sms->resume_at) {
         return poll_maintenance(modem);
     }
@@ -224,12 +225,22 @@ static bool service_online_modem(modem_t **modem, sms_control_t *sms, online_ser
     if (service->diagnostic_pending && esp_timer_get_time() >= service->diagnostic_at) {
         service->diagnostic_pending = false;
         if (registered) {
+#ifdef CONFIG_ROADHOG_SMS_CONTROL
+            if (!sms->configured || !sms_control_quiesce(sms, *modem)) {
+                ESP_LOGW(TAG, "LTE diagnostic skipped: could not establish safe SMS storage");
+                return poll_maintenance(modem);
+            }
+#endif
             ESP_LOGI(TAG, "LTE registration confirmed: %s", lte_label(lte));
             bool uart_reopened;
             *modem = lte_diagnostic_run(*modem, service->config, &uart_reopened);
-            if (*modem && uart_reopened) {
+#ifdef CONFIG_ROADHOG_SMS_CONTROL
+            // Even a diagnostic that never released the UART may have switched
+            // routing to storage. Restore direct routing and scan ME either way.
+            if (*modem) {
                 sms_control_resume(sms, *modem);
             }
+#endif
             // Re-sample the restored UART before attempting a boot report.
             return *modem != NULL;
         }

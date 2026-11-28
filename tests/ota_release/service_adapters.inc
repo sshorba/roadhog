@@ -85,6 +85,11 @@ static esp_err_t esp_ota_mark_app_invalid_rollback(void)
 #include "modem_lifecycle.inc"
 #define TAG "service-loop"
 #define sms_ready service_sms_ready
+#ifdef FIXTURE_LTE_DIAGNOSTIC_ONLY
+#undef CONFIG_ROADHOG_OTA_UPDATE_BENCH
+#undef CONFIG_ROADHOG_OTA_SMS_BENCH
+#define CONFIG_ROADHOG_LTE_DIAGNOSTIC 1
+#endif
 #include "service_loop.inc"
 #undef sms_ready
 #undef TAG
